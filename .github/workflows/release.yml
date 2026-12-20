@@ -1,0 +1,55 @@
+name: Release Images
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  publish-images:
+    name: Build and Push GHCR Images
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate release tag
+        id: meta
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format: $TAG"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+
+      - name: Build and push rays-payments image
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          IMAGE="ghcr.io/yuvaraj-ui132/rays-payments:${TAG}"
+          docker build -t "$IMAGE" -f services/payments/Dockerfile services/payments
+          docker push "$IMAGE"
+
+      - name: Build and push rays-simulator image
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          IMAGE="ghcr.io/yuvaraj-ui132/rays-simulator:${TAG}"
+          docker build -t "$IMAGE" -f services/simulator/Dockerfile services/simulator
+          docker push "$IMAGE"

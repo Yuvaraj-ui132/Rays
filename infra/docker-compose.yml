@@ -1,0 +1,123 @@
+name: rays
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      PAYMENTS_DB: ${PAYMENTS_DB}
+      PAYMENTS_DB_USER: ${PAYMENTS_DB_USER}
+      PAYMENTS_DB_PASSWORD: ${PAYMENTS_DB_PASSWORD}
+    volumes:
+      - rays_pgdata:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  ledger:
+    image: ghcr.io/yuvaraj-ui132/ledgerguard:v1.0.1
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${LEDGER_PORT:-8081}:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: cloud
+      PORT: 8080
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      AUDIT_HMAC_SECRET: ${AUDIT_HMAC_SECRET}
+      LEDGERGUARD_SECURITY_JWT_ISSUER: ${LEDGERGUARD_SECURITY_JWT_ISSUER:-ledgerguard}
+      LEDGERGUARD_DEV_AUTH_ENABLED: "false"
+      KAFKA_ENABLED: "false"
+      LEDGERGUARD_OUTBOX_KAFKA_ENABLED: "false"
+      LEDGERGUARD_TRIAGE_AI_ENABLED: "false"
+      SPRING_AI_CHAT_MODEL: none
+      OPENAI_API_KEY: disabled
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/actuator/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  simulator:
+    build:
+      context: ../services/simulator
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      PORT: 8082
+      PAYMENTS_BASE_URL: http://payments:8080
+      PAYMENTS_PROCESSOR_SECRET: ${PAYMENTS_PROCESSOR_SECRET}
+      SIMULATOR_SHARED_SECRET: ${SIMULATOR_SHARED_SECRET}
+      SIMULATOR_SEED: ${SIMULATOR_SEED:-rayspay-default-seed}
+      SIMULATOR_DELAY_SUCCESS_MS: ${SIMULATOR_DELAY_SUCCESS_MS:-300}
+      SIMULATOR_DELAY_INSUFFICIENT_FUNDS_MS: ${SIMULATOR_DELAY_INSUFFICIENT_FUNDS_MS:-300}
+      SIMULATOR_DELAY_BANK_TIMEOUT_MS: ${SIMULATOR_DELAY_BANK_TIMEOUT_MS:-30000}
+      SIMULATOR_DELAY_LATE_CALLBACK_MS: ${SIMULATOR_DELAY_LATE_CALLBACK_MS:-8000}
+      SIMULATOR_DELAY_DUPLICATE_GAP_MS: ${SIMULATOR_DELAY_DUPLICATE_GAP_MS:-200}
+      SIMULATOR_DELAY_OUT_OF_ORDER_GAP_MS: ${SIMULATOR_DELAY_OUT_OF_ORDER_GAP_MS:-250}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8082/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  payments:
+    build:
+      context: ../services/payments
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ledger:
+        condition: service_healthy
+      simulator:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${PAYMENTS_PORT:-8080}:8080"
+    environment:
+      PORT: 8080
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${PAYMENTS_DB}
+      SPRING_DATASOURCE_USERNAME: ${PAYMENTS_DB_USER}
+      SPRING_DATASOURCE_PASSWORD: ${PAYMENTS_DB_PASSWORD}
+      PAYMENTS_ADMIN_TOKEN: ${PAYMENTS_ADMIN_TOKEN}
+      PAYMENTS_PROCESSOR_SECRET: ${PAYMENTS_PROCESSOR_SECRET}
+      SIMULATOR_BASE_URL: http://simulator:8082
+      SIMULATOR_SHARED_SECRET: ${SIMULATOR_SHARED_SECRET}
+      # Hookmend is not part of this Compose stack. Outbox relay is disabled by
+      # default so events stay PENDING in outbox_events until Hookmend is wired.
+      # HookmendClient still validates these two secrets at bean creation time.
+      OUTBOX_RELAY_ENABLED: ${OUTBOX_RELAY_ENABLED:-false}
+      HOOKMEND_BASE_URL: ${HOOKMEND_BASE_URL:-http://127.0.0.1:3000}
+      HOOKMEND_ADMIN_TOKEN: ${HOOKMEND_ADMIN_TOKEN}
+      HOOKMEND_INGEST_SECRET: ${RAYSPAY_INGEST_SECRET}
+      HOOKMEND_SOURCE_SECRET_ENV_VAR: RAYSPAY_INGEST_SECRET
+      OUTBOX_RELAY_INTERVAL_MS: ${OUTBOX_RELAY_INTERVAL_MS:-500}
+      OUTBOX_RELAY_BACKOFF_BASE_MS: ${OUTBOX_RELAY_BACKOFF_BASE_MS:-500}
+      OUTBOX_RELAY_BACKOFF_MAX_MS: ${OUTBOX_RELAY_BACKOFF_MAX_MS:-30000}
+      LEDGER_BASE_URL: http://ledger:8080
+      LEDGER_JWT_SECRET: ${JWT_SECRET}
+      LEDGER_JWT_ISSUER: ${LEDGERGUARD_SECURITY_JWT_ISSUER:-ledgerguard}
+    healthcheck:
+      test: ["CMD", "java", "-cp", "/app", "HealthCheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+volumes:
+  rays_pgdata:

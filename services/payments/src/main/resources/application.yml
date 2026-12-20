@@ -1,0 +1,80 @@
+server:
+  port: ${PORT:8080}
+  error:
+    include-stacktrace: never
+    include-message: never
+    include-exception: false
+
+spring:
+  application:
+    name: rayspay-payments
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/rayspay_payments_test}
+    username: ${SPRING_DATASOURCE_USERNAME:rayspay_payments}
+    password: ${SPRING_DATASOURCE_PASSWORD:}
+    hikari:
+      maximum-pool-size: ${PAYMENTS_DB_POOL_SIZE:16}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        type:
+          json_format_mapper: org.hibernate.type.format.jackson.Jackson3JsonFormatMapper
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+
+payments:
+  admin-token: ${PAYMENTS_ADMIN_TOKEN:}
+  processor-secret: ${PAYMENTS_PROCESSOR_SECRET:}
+  max-amount-paise: ${PAYMENTS_MAX_AMOUNT_PAISE:10000000}
+  max-body-bytes: ${PAYMENTS_MAX_BODY_BYTES:16384}
+  trust-proxy-hops: ${PAYMENTS_TRUST_PROXY_HOPS:0}
+  ledger:
+    base-url: ${LEDGER_BASE_URL:http://127.0.0.1:8081}
+    jwt-secret: ${LEDGER_JWT_SECRET:}
+    jwt-issuer: ${LEDGER_JWT_ISSUER:ledgerguard}
+    connect-timeout-ms: ${LEDGER_CONNECT_TIMEOUT_MS:2000}
+    read-timeout-ms: ${LEDGER_READ_TIMEOUT_MS:5000}
+    bootstrap-on-startup: ${LEDGER_BOOTSTRAP_ON_STARTUP:true}
+  simulator:
+    base-url: ${SIMULATOR_BASE_URL:http://127.0.0.1:8082}
+    shared-secret: ${SIMULATOR_SHARED_SECRET:}
+    connect-timeout-ms: ${SIMULATOR_CONNECT_TIMEOUT_MS:2000}
+    read-timeout-ms: ${SIMULATOR_READ_TIMEOUT_MS:5000}
+  hookmend:
+    base-url: ${HOOKMEND_BASE_URL:http://127.0.0.1:3000}
+    admin-token: ${HOOKMEND_ADMIN_TOKEN:}
+    ingest-secret: ${HOOKMEND_INGEST_SECRET:}
+    source-secret-env-var: ${HOOKMEND_SOURCE_SECRET_ENV_VAR:RAYSPAY_INGEST_SECRET}
+    connect-timeout-ms: ${HOOKMEND_CONNECT_TIMEOUT_MS:2000}
+    read-timeout-ms: ${HOOKMEND_READ_TIMEOUT_MS:5000}
+  webhooks:
+    allow-insecure: ${PAYMENTS_ALLOW_INSECURE_WEBHOOKS:false}
+  outbox-relay:
+    enabled: ${OUTBOX_RELAY_ENABLED:true}
+    interval-ms: ${OUTBOX_RELAY_INTERVAL_MS:500}
+    batch-size: ${OUTBOX_RELAY_BATCH_SIZE:25}
+    max-attempts: ${OUTBOX_RELAY_MAX_ATTEMPTS:10}
+    backoff-base-ms: ${OUTBOX_RELAY_BACKOFF_BASE_MS:500}
+    backoff-max-ms: ${OUTBOX_RELAY_BACKOFF_MAX_MS:30000}
+  rate-limit:
+    ip-per-minute: ${PAYMENTS_RATE_LIMIT_IP_PER_MINUTE:300}
+    key-per-minute: ${PAYMENTS_RATE_LIMIT_KEY_PER_MINUTE:60}
+    max-buckets: ${PAYMENTS_RATE_LIMIT_MAX_BUCKETS:10000}
+  idempotency:
+    ttl-hours: 24
+    cleanup-enabled: ${PAYMENTS_IDEMPOTENCY_CLEANUP_ENABLED:true}
+    cleanup-batch-size: ${PAYMENTS_IDEMPOTENCY_CLEANUP_BATCH_SIZE:500}
+    cleanup-interval-ms: ${PAYMENTS_IDEMPOTENCY_CLEANUP_INTERVAL_MS:300000}

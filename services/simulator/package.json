@@ -1,0 +1,22 @@
+{
+  "name": "@rayspay/simulator",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Test-mode fake payment processor simulator for Rayspay (fake money only).",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "vitest run",
+    "audit:prod": "npm audit --omit=dev --audit-level=high"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.7.6"
+  },
+  "devDependencies": {
+    "vitest": "^5.1.2"
+  }
+}

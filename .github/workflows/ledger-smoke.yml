@@ -1,0 +1,51 @@
+name: Ledger Smoke Test
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  ledger-smoke:
+    name: Ledger Contract Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+
+      - name: Generate local development secrets
+        run: bash scripts/gen-dev-secrets.sh
+
+      - name: Start PostgreSQL and LedgerGuard v1.0.1
+        run: docker compose --env-file .env -f infra/docker-compose.yml up -d --wait postgres ledger
+
+      - name: Run LedgerGuard contract smoke test
+        run: node scripts/ledger-smoke-test.mjs
+
+      - name: Collect ledger container logs on failure
+        if: failure()
+        run: docker compose --env-file .env -f infra/docker-compose.yml logs --no-color ledger > ledger-container.log
+
+      - name: Upload ledger container logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ledger-container-logs
+          path: ledger-container.log
+
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: |
+          docker compose --env-file .env -f infra/docker-compose.yml down -v || true
+          rm -f .env ledger-container.log

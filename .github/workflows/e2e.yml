@@ -1,0 +1,74 @@
+name: Gateway End-to-End Flow
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-payment-flow:
+    name: Gateway End-to-End Flow
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+
+      - name: Generate local development secrets
+        run: bash scripts/gen-dev-secrets.sh
+
+      - name: Configure short CI delays and fixed seed
+        run: |
+          {
+            echo "SIMULATOR_SEED=ci-e2e-fixed-seed-2026"
+            echo "SIMULATOR_DELAY_SUCCESS_MS=200"
+            echo "SIMULATOR_DELAY_INSUFFICIENT_FUNDS_MS=200"
+            echo "SIMULATOR_DELAY_BANK_TIMEOUT_MS=1500"
+            echo "SIMULATOR_DELAY_LATE_CALLBACK_MS=1200"
+            echo "SIMULATOR_DELAY_DUPLICATE_GAP_MS=200"
+            echo "SIMULATOR_DELAY_OUT_OF_ORDER_GAP_MS=250"
+          } >> .env
+
+      - name: Start Compose stack
+        run: docker compose --env-file .env -f infra/docker-compose.yml up -d --wait
+
+      - name: Run gateway end-to-end payment flow check
+        run: node scripts/e2e-payment-flow.mjs
+
+      - name: Collect container logs on failure (secret-checked)
+        if: failure()
+        run: |
+          docker compose --env-file .env -f infra/docker-compose.yml logs --no-color > e2e-stack.log
+          while IFS='=' read -r k v; do
+            case "$k" in
+              *SECRET*|*TOKEN*|*PASSWORD*)
+                if [ -n "$v" ] && grep -Fq "$v" e2e-stack.log; then
+                  echo "REDACTING secret match for $k"
+                  sed -i "s|${v}|[REDACTED]|g" e2e-stack.log
+                fi
+                ;;
+            esac
+          done < .env
+
+      - name: Upload container logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-stack-logs
+          path: e2e-stack.log
+
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: |
+          docker compose --env-file .env -f infra/docker-compose.yml down -v || true
+          rm -f .env e2e-stack.log

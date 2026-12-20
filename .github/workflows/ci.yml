@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  repo-hygiene:
+    name: Repo Hygiene
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check no .env files other than .env.example are tracked
+        run: |
+          bad_env=$(git ls-files | grep -E '(^|/)\.env($|\.)' | grep -vE '^\.env\.example$' || true)
+          if [ -n "$bad_env" ]; then
+            echo "::error::Tracked .env file(s) detected (only .env.example is allowed):"
+            echo "$bad_env"
+            exit 1
+          fi
+          echo "Tracked .env check passed (0 forbidden .env files)."
+
+      - name: Secret-pattern check
+        run: |
+          if git grep -nE '(^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|gho_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16}|BEGIN ([A-Z0-9 ]+)?PRIVATE KEY)' -- . ':(exclude).github/workflows/ci.yml'; then
+            echo "::error::Potential credential or private key pattern detected in tracked files."
+            exit 1
+          fi
+          echo "Secret-pattern check passed (0 matches)."
