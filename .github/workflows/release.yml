@@ -43,7 +43,14 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           IMAGE="ghcr.io/yuvaraj-ui132/rays-payments:${TAG}"
-          docker build -t "$IMAGE" -f services/payments/Dockerfile services/payments
+          docker build \
+            --provenance=false \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${TAG}" \
+            -t "$IMAGE" \
+            -f services/payments/Dockerfile \
+            services/payments
           docker push "$IMAGE"
 
       - name: Build and push rays-simulator image
@@ -51,5 +58,12 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           IMAGE="ghcr.io/yuvaraj-ui132/rays-simulator:${TAG}"
-          docker build -t "$IMAGE" -f services/simulator/Dockerfile services/simulator
+          docker build \
+            --provenance=false \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${TAG}" \
+            -t "$IMAGE" \
+            -f services/simulator/Dockerfile \
+            services/simulator
           docker push "$IMAGE"
