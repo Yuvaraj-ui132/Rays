@@ -294,6 +294,24 @@ async function main() {
   console.log(`PASS: random scenario deterministic across restarts; live payment -> ${rndStatus}`);
 
   // 8. Hosted checkout e2e flow (invalid token 404, merchant-paid 100/98/2, customer-paid 102/100/2, decline, expired)
+  // Create a dedicated merchant via /v1/admin/merchants so checkout requests do not share the first merchant's 60/min key bucket.
+  const coMerchantRes = await httpJson(`${PAYMENTS_URL}/v1/admin/merchants`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Admin-Token": ADMIN_TOKEN
+    },
+    body: JSON.stringify({ name: `e2e-checkout-${randomUUID()}`, displayName: "E2E Checkout Merchant" })
+  });
+  assert.equal(coMerchantRes.status, 201, `create checkout merchant expected 201 got ${coMerchantRes.status}`);
+  const coMerchantId = coMerchantRes.json.merchantId;
+  const coApiKey = coMerchantRes.json.apiKey;
+
+  async function ledgerBalanceOrZero(code) {
+    const found = await findLedgerAccountByCode(code);
+    return found ? Number(found.balancePaise) : 0;
+  }
+
   const CHECKOUT_URL = `http://127.0.0.1:${env.CHECKOUT_PORT || 3002}`;
   const badPage = await fetch(`${CHECKOUT_URL}/c/not-a-valid-token`);
   assert.equal(badPage.status, 404, `invalid checkout page token expected 404 got ${badPage.status}`);
@@ -319,7 +337,7 @@ async function main() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
+        Authorization: `Bearer ${coApiKey}`,
         "Idempotency-Key": `e2e-co-${randomUUID()}`
       },
       body: JSON.stringify({ amount, currency: "INR", fee_payer: feePayer })
@@ -330,9 +348,9 @@ async function main() {
   }
 
   // 8a. Merchant-paid checkout (10000 -> clearing +10000, merchant +9800, fees +200)
-  const clrM0 = (await findLedgerAccountByCode("RAYSPAY-CLEARING")).balancePaise;
-  const feesM0 = (await findLedgerAccountByCode("RAYSPAY-FEES")).balancePaise;
-  const merchM0 = (await findLedgerAccountByCode(`RAYSPAY-MERCHANT-${merchantId}`)).balancePaise;
+  const clrM0 = await ledgerBalanceOrZero("RAYSPAY-CLEARING");
+  const feesM0 = await ledgerBalanceOrZero("RAYSPAY-FEES");
+  const merchM0 = await ledgerBalanceOrZero(`RAYSPAY-MERCHANT-${coMerchantId}`);
 
   const coMerch = await createCheckoutSession(10_000, "merchant");
   const coMerchLook = await httpJson(`${CHECKOUT_URL}/api/session?token=${encodeURIComponent(coMerch.token)}`);
@@ -347,15 +365,15 @@ async function main() {
   assert.equal(coMerchPay.status, 202);
   const coMerchDone = await pollCheckoutStatus(coMerch.token, "completed");
   assert.equal(coMerchDone.paymentStatus, "captured");
-  assert.equal((await findLedgerAccountByCode("RAYSPAY-CLEARING")).balancePaise - clrM0, 10_000);
-  assert.equal((await findLedgerAccountByCode(`RAYSPAY-MERCHANT-${merchantId}`)).balancePaise - merchM0, 9_800);
-  assert.equal((await findLedgerAccountByCode("RAYSPAY-FEES")).balancePaise - feesM0, 200);
+  assert.equal((await ledgerBalanceOrZero("RAYSPAY-CLEARING")) - clrM0, 10_000);
+  assert.equal((await ledgerBalanceOrZero(`RAYSPAY-MERCHANT-${coMerchantId}`)) - merchM0, 9_800);
+  assert.equal((await ledgerBalanceOrZero("RAYSPAY-FEES")) - feesM0, 200);
   console.log("PASS: checkout merchant-paid approve -> captured, ledger +100/+98/+2");
 
   // 8b. Customer-paid checkout (10000 + 200 -> clearing +10200, merchant +10000, fees +200)
-  const clrC0 = (await findLedgerAccountByCode("RAYSPAY-CLEARING")).balancePaise;
-  const feesC0 = (await findLedgerAccountByCode("RAYSPAY-FEES")).balancePaise;
-  const merchC0 = (await findLedgerAccountByCode(`RAYSPAY-MERCHANT-${merchantId}`)).balancePaise;
+  const clrC0 = await ledgerBalanceOrZero("RAYSPAY-CLEARING");
+  const feesC0 = await ledgerBalanceOrZero("RAYSPAY-FEES");
+  const merchC0 = await ledgerBalanceOrZero(`RAYSPAY-MERCHANT-${coMerchantId}`);
 
   const coCust = await createCheckoutSession(10_000, "customer");
   const coCustLook = await httpJson(`${CHECKOUT_URL}/api/session?token=${encodeURIComponent(coCust.token)}`);
@@ -370,9 +388,9 @@ async function main() {
   assert.equal(coCustPay.status, 202);
   const coCustDone = await pollCheckoutStatus(coCust.token, "completed");
   assert.equal(coCustDone.paymentStatus, "captured");
-  assert.equal((await findLedgerAccountByCode("RAYSPAY-CLEARING")).balancePaise - clrC0, 10_200);
-  assert.equal((await findLedgerAccountByCode(`RAYSPAY-MERCHANT-${merchantId}`)).balancePaise - merchC0, 10_000);
-  assert.equal((await findLedgerAccountByCode("RAYSPAY-FEES")).balancePaise - feesC0, 200);
+  assert.equal((await ledgerBalanceOrZero("RAYSPAY-CLEARING")) - clrC0, 10_200);
+  assert.equal((await ledgerBalanceOrZero(`RAYSPAY-MERCHANT-${coMerchantId}`)) - merchC0, 10_000);
+  assert.equal((await ledgerBalanceOrZero("RAYSPAY-FEES")) - feesC0, 200);
   console.log("PASS: checkout customer-paid approve -> captured, ledger +102/+100/+2");
 
   // 8c. Checkout decline -> failed
