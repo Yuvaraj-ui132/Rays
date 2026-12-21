@@ -9,12 +9,12 @@
 3. The customer opens `/c/<token>` in a browser. The `services/checkout` BFF validates the token format (`^[A-Za-z0-9_-]{43}$`), looks up safe display fields via HMAC-signed `POST /internal/checkout/lookup`, and renders the checkout page.
 4. The customer chooses a method (`card`, `upi`, or `netbanking`) and a sandbox outcome (`approve`, `decline`, or `timeout`):
    - **Card:** test card chooser only (no card-number input fields).
-   - **UPI:** displays an SVG QR code encoding `${CHECKOUT_BASE_URL}/c/<token>/sandbox` and plain text `test@rayspay` (never a `upi://` URI).
+   - **UPI:** displays an SVG QR code (`data:image/svg+xml;base64,...`, rendered as an `<img>`) encoding `${CHECKOUT_BASE_URL}/c/<token>/sandbox` and plain text `test@rayspay` (never a `upi://` URI).
    - **Netbanking:** chooser with 3 fake test banks.
 5. Submitting payment calls `POST /api/pay` on `services/checkout`, which forwards to HMAC-signed `POST /internal/checkout/pay` on `services/payments`.
 6. `services/payments` locks the session row, ensures at most one payment is created, creates a payment with `capture_mode = 'automatic'`, and calls `services/simulator`.
-7. When the simulator's `authorization_succeeded` callback commits, `services/payments` attempts automatic capture against LedgerGuard (reusing deterministic key `capture:<paymentId>`). If auto-capture fails, the payment remains `authorized` for manual capture.
-8. The browser polls `GET /api/status` (capped per server) until the session finishes, then shows a result screen with a "Return to merchant" link only if `success_url` was set (or `cancel_url` on cancel).
+7. When the simulator's `authorization_succeeded` callback commits, `services/payments` attempts automatic capture against LedgerGuard (reusing deterministic key `capture:<paymentId>`). On capture (or authorization failure), `checkout_sessions.status` moves to `'completed'` (and the API returns `"completed"` or `"failed"`). If auto-capture fails, the payment remains `authorized` for manual capture and a counts-only warning is logged.
+8. While payment is in flight, the database row stays `'open'` and the API derives `"processing"`. The browser polls `GET /api/status` (capped per server) until the session finishes, then shows a result screen with a "Return to merchant" link only if `success_url` was set (or `cancel_url` on cancel).
 
 ## 2. Public vs Internal Surfaces
 
