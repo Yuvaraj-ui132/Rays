@@ -41,6 +41,10 @@ simulator_shared_secret="$(gen_hex_32)"
 while [ "${simulator_shared_secret}" = "${jwt_secret}" ] || [ "${simulator_shared_secret}" = "${audit_secret}" ] || [ "${simulator_shared_secret}" = "${payments_processor_secret}" ]; do
   simulator_shared_secret="$(gen_hex_32)"
 done
+checkout_internal_secret="$(gen_hex_32)"
+while [ "${checkout_internal_secret}" = "${jwt_secret}" ] || [ "${checkout_internal_secret}" = "${audit_secret}" ] || [ "${checkout_internal_secret}" = "${payments_processor_secret}" ] || [ "${checkout_internal_secret}" = "${simulator_shared_secret}" ]; do
+  checkout_internal_secret="$(gen_hex_32)"
+done
 # Still required by HookmendClient startup validation even with OUTBOX_RELAY_ENABLED=false
 hookmend_admin_token="$(gen_hex_32)"
 rayspay_ingest_secret="$(gen_hex_32)"
@@ -74,6 +78,10 @@ RAYSPAY_INGEST_SECRET=${rayspay_ingest_secret}
 
 SIMULATOR_SHARED_SECRET=${simulator_shared_secret}
 SIMULATOR_SEED=rayspay-default-seed
+
+CHECKOUT_PORT=3002
+CHECKOUT_BASE_URL=http://127.0.0.1:3002
+CHECKOUT_INTERNAL_SECRET=${checkout_internal_secret}
 EOF
 
 chmod 600 "${ENV_FILE}"
