@@ -142,7 +142,7 @@ class MultiMerchantIsolationIT {
         mockMvc.perform(get("/v1/payments")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + b.apiKey()))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.items.length()").value(0));
+                .andExpect(jsonPath("$.data.length()").value(0));
 
         // Rotate Merchant A's key -> old key revoked immediately, new key works
         MvcResult rotRes = mockMvc.perform(post("/v1/admin/merchants/" + a.id() + "/rotate-key")
