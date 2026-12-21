@@ -43,7 +43,8 @@ public class AdminTokenFilter extends OncePerRequestFilter {
                 || path.equals("/internal/checkout") || path.startsWith("/internal/checkout/")) {
             return true;
         }
-        return !(path.equals("/internal") || path.startsWith("/internal/"));
+        return !(path.equals("/internal") || path.startsWith("/internal/")
+                || path.equals("/v1/admin") || path.startsWith("/v1/admin/"));
     }
 
     @Override

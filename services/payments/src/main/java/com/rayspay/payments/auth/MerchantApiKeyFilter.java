@@ -44,6 +44,9 @@ public class MerchantApiKeyFilter extends OncePerRequestFilter {
         if (contextPath != null && !contextPath.isEmpty() && path.startsWith(contextPath)) {
             path = path.substring(contextPath.length());
         }
+        if (path.equals("/v1/admin") || path.startsWith("/v1/admin/")) {
+            return true;
+        }
         return !(path.equals("/v1") || path.startsWith("/v1/"));
     }
 

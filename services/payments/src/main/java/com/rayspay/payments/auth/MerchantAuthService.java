@@ -2,6 +2,8 @@ package com.rayspay.payments.auth;
 
 import com.rayspay.payments.merchant.ApiKeyEntity;
 import com.rayspay.payments.merchant.ApiKeyRepository;
+import com.rayspay.payments.merchant.MerchantEntity;
+import com.rayspay.payments.merchant.MerchantRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -17,9 +19,11 @@ import java.util.UUID;
 public class MerchantAuthService {
 
     private final ApiKeyRepository apiKeyRepository;
+    private final MerchantRepository merchantRepository;
 
-    public MerchantAuthService(ApiKeyRepository apiKeyRepository) {
+    public MerchantAuthService(ApiKeyRepository apiKeyRepository, MerchantRepository merchantRepository) {
         this.apiKeyRepository = apiKeyRepository;
+        this.merchantRepository = merchantRepository;
     }
 
     @Transactional(readOnly = true)
@@ -47,6 +51,10 @@ public class MerchantAuthService {
         byte[] storedDigest = HexFormat.of().parseHex(candidate.getKeyHash().trim());
         boolean hashMatches = MessageDigest.isEqual(presentedDigest, storedDigest);
         if (!hashMatches || candidate.getRevokedAt() != null) {
+            return Optional.empty();
+        }
+        Optional<MerchantEntity> merchantOpt = merchantRepository.findById(candidate.getMerchantId());
+        if (merchantOpt.isEmpty() || merchantOpt.get().getDisabledAt() != null) {
             return Optional.empty();
         }
         return Optional.of(new AuthenticatedMerchant(candidate.getMerchantId(), candidate.getKeyPrefix()));
