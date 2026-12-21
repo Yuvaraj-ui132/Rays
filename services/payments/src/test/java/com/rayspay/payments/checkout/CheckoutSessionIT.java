@@ -1,4 +1,4 @@
-package com.rayspay.payments;
+package com.rayspay.payments.checkout;
 
 import com.rayspay.payments.api.PaymentController;
 import com.rayspay.payments.auth.AdminTokenFilter;

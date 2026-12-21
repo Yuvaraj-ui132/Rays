@@ -39,7 +39,8 @@ public class AdminTokenFilter extends OncePerRequestFilter {
         if (contextPath != null && !contextPath.isEmpty() && path.startsWith(contextPath)) {
             path = path.substring(contextPath.length());
         }
-        if (path.equals("/internal/processor-events") || path.startsWith("/internal/processor-events/")) {
+        if (path.equals("/internal/processor-events") || path.startsWith("/internal/processor-events/")
+                || path.equals("/internal/checkout") || path.startsWith("/internal/checkout/")) {
             return true;
         }
         return !(path.equals("/internal") || path.startsWith("/internal/"));

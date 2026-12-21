@@ -44,6 +44,7 @@ class RateLimitIntegrationIT {
         registry.add("spring.datasource.password", POSTGRES::getPassword);
         registry.add("payments.admin-token", () -> TEST_ADMIN_TOKEN);
         registry.add("payments.processor-secret", () -> "test-suite-processor-secret-at-least-32-bytes!");
+        registry.add("payments.checkout.internal-secret", () -> "it-checkout-internal-secret-at-least-32-b!");
         registry.add("payments.simulator.shared-secret", () -> "test-suite-simulator-secret-at-least-32-bytes!");
         registry.add("payments.hookmend.admin-token", () -> "test-suite-hookmend-admin-token-32-chars!!");
         registry.add("payments.hookmend.ingest-secret", () -> "test-suite-hookmend-ingest-secret-32-bytes!");

@@ -217,6 +217,7 @@ class WebhookAndOutboxIT {
         registry.add("spring.datasource.password", POSTGRES::getPassword);
         registry.add("payments.admin-token", () -> TEST_ADMIN_TOKEN);
         registry.add("payments.processor-secret", () -> "webhook-it-processor-secret-32-bytes!!!!!!");
+        registry.add("payments.checkout.internal-secret", () -> "it-checkout-internal-secret-at-least-32-b!");
         registry.add("payments.ledger.jwt-secret", () -> "webhook-it-ledger-jwt-secret-32-bytes!!!!!");
         registry.add("payments.ledger.bootstrap-on-startup", () -> false);
         registry.add("payments.simulator.shared-secret", () -> "webhook-it-simulator-secret-32-bytes!!!!!!");
