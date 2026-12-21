@@ -12,6 +12,9 @@ public record CaptureResponse(
         String currency,
         String merchantReference,
         UUID ledgerCaptureJournalId,
-        Instant updatedAt
+        Instant updatedAt,
+        long totalPaise,
+        long netToMerchantPaise,
+        String feePayer
 ) {
 }

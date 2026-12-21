@@ -9,6 +9,10 @@ public record PaymentResponse(
         long amountPaise,
         String currency,
         String merchantReference,
-        Instant createdAt
+        Instant createdAt,
+        long feePaise,
+        long totalPaise,
+        long netToMerchantPaise,
+        String feePayer
 ) {
 }

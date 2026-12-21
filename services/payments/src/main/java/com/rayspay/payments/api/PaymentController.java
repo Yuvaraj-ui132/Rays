@@ -37,7 +37,8 @@ public class PaymentController {
     public static final String IDEMPOTENT_REPLAYED_HEADER = "Idempotent-Replayed";
 
     private static final Pattern SAFE_IDENTIFIER = Pattern.compile("^[A-Za-z0-9_.:-]{1,128}$");
-    private static final Set<String> ALLOWED_CREATE_FIELDS = Set.of("amountPaise", "currency", "merchantReference");
+    private static final Set<String> ALLOWED_CREATE_FIELDS = Set.of("amountPaise", "currency", "merchantReference", "fee_payer");
+    private static final Set<String> ALLOWED_FEE_PAYERS = Set.of("merchant", "customer");
     private static final Set<String> ALLOWED_CONFIRM_FIELDS = Set.of("testScenario");
     private static final Set<String> ALLOWED_SCENARIOS = Set.of(
             "success", "insufficient_funds", "bank_timeout",
@@ -309,7 +310,17 @@ public class PaymentController {
             merchantReference = refNode.asString();
         }
 
-        return new CreatePaymentInput(amountPaise, currency, merchantReference);
+        String feePayer = "merchant";
+        JsonNode feePayerNode = root.get("fee_payer");
+        if (feePayerNode != null && !feePayerNode.isNull()) {
+            if (!feePayerNode.isString() || !ALLOWED_FEE_PAYERS.contains(feePayerNode.asString())) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_REQUEST",
+                        "fee_payer must be merchant or customer");
+            }
+            feePayer = feePayerNode.asString();
+        }
+
+        return new CreatePaymentInput(amountPaise, currency, merchantReference, feePayer);
     }
 
     private PaymentStatus parseStatusFilter(String statusParam) {
