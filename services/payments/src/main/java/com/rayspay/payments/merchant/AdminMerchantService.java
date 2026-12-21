@@ -11,6 +11,7 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 @Service
@@ -20,17 +21,20 @@ public class AdminMerchantService {
     private final ApiKeyRepository apiKeyRepository;
     private final ApiKeyGenerator apiKeyGenerator;
     private final JdbcTemplate jdbcTemplate;
+    private final AdminAuditLogService auditLogService;
     private final Clock clock = Clock.systemUTC();
 
     public AdminMerchantService(
             MerchantRepository merchantRepository,
             ApiKeyRepository apiKeyRepository,
             ApiKeyGenerator apiKeyGenerator,
-            JdbcTemplate jdbcTemplate) {
+            JdbcTemplate jdbcTemplate,
+            AdminAuditLogService auditLogService) {
         this.merchantRepository = merchantRepository;
         this.apiKeyRepository = apiKeyRepository;
         this.apiKeyGenerator = apiKeyGenerator;
         this.jdbcTemplate = jdbcTemplate;
+        this.auditLogService = auditLogService;
     }
 
     @Transactional(readOnly = true)
@@ -79,10 +83,18 @@ public class AdminMerchantService {
                 generated.keyHash(),
                 now
         ));
+        String resolvedDisplay = merchant.getDisplayName() != null ? merchant.getDisplayName() : merchant.getName();
+        auditLogService.record(
+                "admin",
+                "merchant.created",
+                "merchant",
+                merchant.getId().toString(),
+                Map.of("name", merchant.getName(), "displayName", resolvedDisplay, "keyPrefix", generated.keyPrefix())
+        );
         return new AdminCreateMerchantResponse(
                 merchant.getId(),
                 merchant.getName(),
-                merchant.getDisplayName() != null ? merchant.getDisplayName() : merchant.getName(),
+                resolvedDisplay,
                 generated.plaintextKey(),
                 generated.keyPrefix(),
                 "active",
@@ -107,6 +119,13 @@ public class AdminMerchantService {
                 generated.keyHash(),
                 now
         ));
+        auditLogService.record(
+                "admin",
+                "merchant.key_rotated",
+                "merchant",
+                merchant.getId().toString(),
+                Map.of("keyPrefix", generated.keyPrefix())
+        );
         return new RotateKeyResponse(
                 merchant.getId(),
                 generated.plaintextKey(),
@@ -124,6 +143,7 @@ public class AdminMerchantService {
             merchant.setDisabledAt(now);
             merchantRepository.save(merchant);
         }
+        auditLogService.record("admin", "merchant.disabled", "merchant", merchant.getId().toString(), Map.of());
         return new MerchantStatusResponse(merchant.getId(), "disabled", merchant.getDisabledAt());
     }
 
@@ -135,6 +155,7 @@ public class AdminMerchantService {
             merchant.setDisabledAt(null);
             merchantRepository.save(merchant);
         }
+        auditLogService.record("admin", "merchant.enabled", "merchant", merchant.getId().toString(), Map.of());
         return new MerchantStatusResponse(merchant.getId(), "active", null);
     }
 
