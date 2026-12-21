@@ -13,6 +13,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
@@ -209,9 +210,48 @@ public class PaymentApiService {
                     "Only authorized payments can be captured");
         }
 
-        long amountPaise = payment.getAmountPaise();
-        long feePaise = FeeCalculator.calculateFeePaise(amountPaise);
-        long netPaise = amountPaise - feePaise;
+        CaptureOutcome outcome = executeCapture(payment, "merchant:" + merchantId, "Payment captured");
+
+        CaptureResponse response = new CaptureResponse(
+                paymentId,
+                PaymentStatus.CAPTURED.dbValue(),
+                outcome.breakdown().amountPaise(),
+                outcome.breakdown().feePaise(),
+                outcome.breakdown().netToMerchantPaise(),
+                payment.getCurrency().trim(),
+                payment.getMerchantReference(),
+                outcome.captureJournalId(),
+                payment.getUpdatedAt()
+        );
+        String responseJson = objectMapper.writeValueAsString(response);
+        idempotencyHelper.storeResponse(reservation.keyRowId(), HttpStatus.OK.value(), responseJson);
+
+        return new CreatePaymentResult(HttpStatus.OK.value(), responseJson, false);
+    }
+
+    /**
+     * Attempts automatic capture for a checkout payment in a fresh transaction after the
+     * {@code authorized} callback has committed. Reuses the exact same capture logic and
+     * deterministic LedgerGuard idempotency key {@code capture:<paymentId>}.
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean autoCapturePayment(UUID paymentId) {
+        PaymentEntity payment = paymentRepository.findByIdForUpdate(paymentId).orElse(null);
+        if (payment == null || payment.getStatus() != PaymentStatus.AUTHORIZED) {
+            return false;
+        }
+        if (!"automatic".equals(payment.getCaptureMode())) {
+            return false;
+        }
+        executeCapture(payment, "system:auto-capture", "Checkout payment auto-captured");
+        return true;
+    }
+
+    private CaptureOutcome executeCapture(PaymentEntity payment, String actor, String reason) {
+        UUID paymentId = payment.getId();
+        UUID merchantId = payment.getMerchantId();
+        FeeCalculator.FeeBreakdown breakdown =
+                FeeCalculator.calculateBreakdown(payment.getAmountPaise(), payment.getFeePayer());
 
         LedgerAccountManager.GlobalAccounts globals = ledgerAccountManager.getOrEnsureGlobalAccounts();
         UUID merchantAccountId = ledgerAccountManager.ensureMerchantAccount(merchantId);
@@ -221,21 +261,34 @@ public class PaymentApiService {
                 globals.clearingAccountId(),
                 merchantAccountId,
                 globals.feesAccountId(),
-                amountPaise,
-                feePaise
+                breakdown.totalPaise(),
+                breakdown.feePaise()
         );
 
         payment.setLedgerCaptureJournalId(captureJournalId);
-        paymentStateMachine.transition(payment, PaymentStatus.CAPTURED, "merchant:" + merchantId, "Payment captured");
+        paymentStateMachine.transition(payment, PaymentStatus.CAPTURED, actor, reason);
+
+        jdbcTemplate.update(
+                """
+                UPDATE checkout_sessions
+                SET status = 'completed', updated_at = ?
+                WHERE payment_id = ? AND status = 'open'
+                """,
+                Timestamp.from(payment.getUpdatedAt()),
+                paymentId
+        );
 
         UUID eventId = UUID.randomUUID();
         Map<String, Object> outboxPayload = new LinkedHashMap<>();
         outboxPayload.put("eventId", eventId);
         outboxPayload.put("paymentId", paymentId);
         outboxPayload.put("merchantId", merchantId);
-        outboxPayload.put("amountPaise", amountPaise);
-        outboxPayload.put("feePaise", feePaise);
-        outboxPayload.put("netPaise", netPaise);
+        outboxPayload.put("amountPaise", breakdown.amountPaise());
+        outboxPayload.put("feePaise", breakdown.feePaise());
+        outboxPayload.put("netPaise", breakdown.netToMerchantPaise());
+        outboxPayload.put("totalPaise", breakdown.totalPaise());
+        outboxPayload.put("netToMerchantPaise", breakdown.netToMerchantPaise());
+        outboxPayload.put("feePayer", breakdown.feePayer());
         outboxPayload.put("currency", payment.getCurrency().trim());
         outboxPayload.put("status", PaymentStatus.CAPTURED.dbValue());
         outboxPayload.put("ledgerCaptureJournalId", captureJournalId);
@@ -243,21 +296,10 @@ public class PaymentApiService {
         outboxPayload.put("createdAt", payment.getUpdatedAt());
         insertOutboxEvent(eventId, paymentId, "payment.captured", outboxPayload, payment.getUpdatedAt());
 
-        CaptureResponse response = new CaptureResponse(
-                paymentId,
-                PaymentStatus.CAPTURED.dbValue(),
-                amountPaise,
-                feePaise,
-                netPaise,
-                payment.getCurrency().trim(),
-                payment.getMerchantReference(),
-                captureJournalId,
-                payment.getUpdatedAt()
-        );
-        String responseJson = objectMapper.writeValueAsString(response);
-        idempotencyHelper.storeResponse(reservation.keyRowId(), HttpStatus.OK.value(), responseJson);
+        return new CaptureOutcome(breakdown, captureJournalId);
+    }
 
-        return new CreatePaymentResult(HttpStatus.OK.value(), responseJson, false);
+    private record CaptureOutcome(FeeCalculator.FeeBreakdown breakdown, UUID captureJournalId) {
     }
 
     @Transactional

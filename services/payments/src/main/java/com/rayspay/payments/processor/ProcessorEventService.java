@@ -1,14 +1,19 @@
 package com.rayspay.payments.processor;
 
+import com.rayspay.payments.api.PaymentApiService;
 import com.rayspay.payments.common.ApiException;
 import com.rayspay.payments.domain.PaymentEntity;
 import com.rayspay.payments.domain.PaymentRepository;
 import com.rayspay.payments.domain.PaymentStateMachine;
 import com.rayspay.payments.domain.PaymentStatus;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.databind.ObjectMapper;
 
 import java.sql.Timestamp;
@@ -26,9 +31,12 @@ import java.util.UUID;
 @Service
 public class ProcessorEventService {
 
+    private static final Logger log = LoggerFactory.getLogger(ProcessorEventService.class);
+
     private final JdbcTemplate jdbcTemplate;
     private final PaymentRepository paymentRepository;
     private final PaymentStateMachine paymentStateMachine;
+    private final PaymentApiService paymentApiService;
     private final ObjectMapper objectMapper;
     private final Clock clock = Clock.systemUTC();
 
@@ -36,10 +44,12 @@ public class ProcessorEventService {
             JdbcTemplate jdbcTemplate,
             PaymentRepository paymentRepository,
             PaymentStateMachine paymentStateMachine,
+            PaymentApiService paymentApiService,
             ObjectMapper objectMapper) {
         this.jdbcTemplate = jdbcTemplate;
         this.paymentRepository = paymentRepository;
         this.paymentStateMachine = paymentStateMachine;
+        this.paymentApiService = paymentApiService;
         this.objectMapper = objectMapper;
     }
 
@@ -82,6 +92,18 @@ public class ProcessorEventService {
                     : (succeeded ? "Authorization succeeded" : "Authorization failed");
 
             paymentStateMachine.transition(payment, targetStatus, "processor", transitionReason);
+
+            if (!succeeded) {
+                jdbcTemplate.update(
+                        """
+                        UPDATE checkout_sessions
+                        SET status = 'completed', updated_at = ?
+                        WHERE payment_id = ? AND status = 'open'
+                        """,
+                        Timestamp.from(now),
+                        payment.getId()
+                );
+            }
 
             UUID outboxEventId = UUID.randomUUID();
             Map<String, Object> outboxPayload = new LinkedHashMap<>();
@@ -149,7 +171,29 @@ public class ProcessorEventService {
             return new ProcessorEventResult(raced.status(), raced.bodyJson(), true);
         }
 
+        if ("processed".equals(resultLabel)
+                && "authorization_succeeded".equals(input.type())
+                && "automatic".equals(payment.getCaptureMode())) {
+            UUID paymentIdToCapture = payment.getId();
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        attemptAutoCapture(paymentIdToCapture);
+                    }
+                });
+            }
+        }
+
         return new ProcessorEventResult(200, responseJson, false);
+    }
+
+    private void attemptAutoCapture(UUID paymentId) {
+        try {
+            paymentApiService.autoCapturePayment(paymentId);
+        } catch (RuntimeException ex) {
+            log.warn("Auto-capture failed count=1 type={}", ex.getClass().getSimpleName());
+        }
     }
 
     public record ProcessorEventInput(UUID eventId, UUID paymentId, String type, String reason) {
