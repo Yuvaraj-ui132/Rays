@@ -38,6 +38,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -241,5 +242,53 @@ class CheckoutInternalIT {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void merchantSessionReadDerivesProcessingAndDuplicateClientRefReturns409() throws Exception {
+        MvcResult mRes = mockMvc.perform(post("/internal/merchants")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Ref Merchant " + UUID.randomUUID() + "\"}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String apiKey = objectMapper.readTree(mRes.getResponse().getContentAsString()).get("apiKey").asString();
+        String clientRef = "dup-ref-" + UUID.randomUUID();
+
+        MvcResult s1Res = mockMvc.perform(post("/v1/checkout/sessions")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + apiKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"amount\":5000,\"currency\":\"INR\",\"client_reference\":\"" + clientRef + "\"}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        JsonNode s1Json = objectMapper.readTree(s1Res.getResponse().getContentAsString());
+        UUID s1Id = UUID.fromString(s1Json.get("id").asString());
+        String s1Token = s1Json.get("url").asString().substring(s1Json.get("url").asString().lastIndexOf('/') + 1);
+
+        MvcResult pay1 = signedPost("/internal/checkout/pay",
+                "{\"token\":\"" + s1Token + "\",\"method\":\"card\",\"outcome\":\"approve\"}");
+        assertThat(pay1.getResponse().getStatus()).isEqualTo(202);
+
+        // Merchant GET now derives "processing" while payment is in flight
+        mockMvc.perform(get("/v1/checkout/sessions/" + s1Id)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + apiKey))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("processing"));
+
+        // Second session reusing client_reference fails with 409 DUPLICATE_MERCHANT_REFERENCE (not 500)
+        MvcResult s2Res = mockMvc.perform(post("/v1/checkout/sessions")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + apiKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"amount\":5000,\"currency\":\"INR\",\"client_reference\":\"" + clientRef + "\"}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        JsonNode s2Json = objectMapper.readTree(s2Res.getResponse().getContentAsString());
+        String s2Token = s2Json.get("url").asString().substring(s2Json.get("url").asString().lastIndexOf('/') + 1);
+
+        MvcResult pay2 = signedPost("/internal/checkout/pay",
+                "{\"token\":\"" + s2Token + "\",\"method\":\"card\",\"outcome\":\"approve\"}");
+        assertThat(pay2.getResponse().getStatus()).isEqualTo(409);
+        assertThat(objectMapper.readTree(pay2.getResponse().getContentAsString()).get("code").asString())
+                .isEqualTo("DUPLICATE_MERCHANT_REFERENCE");
     }
 }

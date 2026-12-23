@@ -26,6 +26,7 @@ import java.util.TreeMap;
 public class AdminAuditLogService {
 
     public static final String GENESIS_HASH = "0".repeat(64);
+    private static final int VERIFY_BATCH_SIZE = 500;
     private static final long ADVISORY_LOCK_KEY = 7279202601L;
 
     private final JdbcTemplate jdbcTemplate;
@@ -118,40 +119,56 @@ public class AdminAuditLogService {
 
     @Transactional(readOnly = true)
     public VerifyResult verifyChain() {
-        List<RawAuditRow> rows = jdbcTemplate.query(
-                """
-                SELECT id, at, actor, action, target_type, target_id, details::text AS details_text, prev_hash, row_hash
-                FROM admin_audit_log
-                ORDER BY id ASC
-                """,
-                (rs, rowNum) -> new RawAuditRow(
-                        rs.getLong("id"),
-                        rs.getTimestamp("at").toInstant().truncatedTo(ChronoUnit.MICROS),
-                        rs.getString("actor"),
-                        rs.getString("action"),
-                        rs.getString("target_type"),
-                        rs.getString("target_id"),
-                        rs.getString("details_text"),
-                        rs.getString("prev_hash").trim(),
-                        rs.getString("row_hash").trim()
-                )
-        );
-
         String expectedPrev = GENESIS_HASH;
-        for (RawAuditRow row : rows) {
-            if (!expectedPrev.equals(row.prevHash())) {
-                return new VerifyResult(false, row.id(), rows.size());
+        long lastId = 0L;
+        int totalCount = 0;
+
+        while (true) {
+            List<RawAuditRow> batch = jdbcTemplate.query(
+                    """
+                    SELECT id, at, actor, action, target_type, target_id, details::text AS details_text, prev_hash, row_hash
+                    FROM admin_audit_log
+                    WHERE id > ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (rs, rowNum) -> new RawAuditRow(
+                            rs.getLong("id"),
+                            rs.getTimestamp("at").toInstant().truncatedTo(ChronoUnit.MICROS),
+                            rs.getString("actor"),
+                            rs.getString("action"),
+                            rs.getString("target_type"),
+                            rs.getString("target_id"),
+                            rs.getString("details_text"),
+                            rs.getString("prev_hash").trim(),
+                            rs.getString("row_hash").trim()
+                    ),
+                    lastId,
+                    VERIFY_BATCH_SIZE
+            );
+            if (batch.isEmpty()) {
+                break;
             }
-            String canonicalDetails = canonicalizeJson(row.detailsText());
-            String recomputed = computeRowHash(
-                    row.prevHash(), row.at(), row.actor(), row.action(),
-                    row.targetType(), row.targetId(), canonicalDetails);
-            if (!recomputed.equals(row.rowHash())) {
-                return new VerifyResult(false, row.id(), rows.size());
+            for (RawAuditRow row : batch) {
+                totalCount++;
+                if (!expectedPrev.equals(row.prevHash())) {
+                    return new VerifyResult(false, row.id(), totalCount);
+                }
+                String canonicalDetails = canonicalizeJson(row.detailsText());
+                String recomputed = computeRowHash(
+                        row.prevHash(), row.at(), row.actor(), row.action(),
+                        row.targetType(), row.targetId(), canonicalDetails);
+                if (!recomputed.equals(row.rowHash())) {
+                    return new VerifyResult(false, row.id(), totalCount);
+                }
+                expectedPrev = row.rowHash();
+                lastId = row.id();
             }
-            expectedPrev = row.rowHash();
+            if (batch.size() < VERIFY_BATCH_SIZE) {
+                break;
+            }
         }
-        return new VerifyResult(true, null, rows.size());
+        return new VerifyResult(true, null, totalCount);
     }
 
     private String computeRowHash(

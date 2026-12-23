@@ -4,6 +4,7 @@ import com.rayspay.payments.common.ApiException;
 import com.rayspay.payments.domain.PaymentStatus;
 import com.rayspay.payments.ledger.FeeCalculator;
 import com.rayspay.payments.simulator.SimulatorClient;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -22,6 +23,7 @@ import java.util.UUID;
 @Service
 public class CheckoutInternalService {
 
+    private static final String DUPLICATE_REF_CONSTRAINT = "uq_payments_merchant_reference";
     public static final List<String> ALLOWED_METHODS = List.of("card", "upi", "netbanking");
     private static final Map<String, String> OUTCOME_TO_SCENARIO = Map.of(
             "approve", "success",
@@ -144,25 +146,33 @@ public class CheckoutInternalService {
                 FeeCalculator.calculateBreakdown(session.getAmountPaise(), session.getFeePayer());
 
         UUID paymentId = UUID.randomUUID();
-        jdbcTemplate.update(
-                """
-                INSERT INTO payments (
-                    id, merchant_id, merchant_reference, amount_paise, currency, status,
-                    fee_payer, customer_fee_paise, capture_mode, version, created_at, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'automatic', 0, ?, ?)
-                """,
-                paymentId,
-                session.getMerchantId(),
-                session.getClientReference(),
-                session.getAmountPaise(),
-                session.getCurrency().trim(),
-                PaymentStatus.CREATED.dbValue(),
-                breakdown.feePayer(),
-                breakdown.customerFeePaise(),
-                Timestamp.from(now),
-                Timestamp.from(now)
-        );
+        try {
+            jdbcTemplate.update(
+                    """
+                    INSERT INTO payments (
+                        id, merchant_id, merchant_reference, amount_paise, currency, status,
+                        fee_payer, customer_fee_paise, capture_mode, version, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'automatic', 0, ?, ?)
+                    """,
+                    paymentId,
+                    session.getMerchantId(),
+                    session.getClientReference(),
+                    session.getAmountPaise(),
+                    session.getCurrency().trim(),
+                    PaymentStatus.CREATED.dbValue(),
+                    breakdown.feePayer(),
+                    breakdown.customerFeePaise(),
+                    Timestamp.from(now),
+                    Timestamp.from(now)
+            );
+        } catch (DataIntegrityViolationException ex) {
+            if (isDuplicateMerchantReference(ex)) {
+                throw new ApiException(HttpStatus.CONFLICT, "DUPLICATE_MERCHANT_REFERENCE",
+                        "merchantReference already exists for this merchant");
+            }
+            throw ex;
+        }
 
         jdbcTemplate.update(
                 """
@@ -235,7 +245,7 @@ public class CheckoutInternalService {
         return result;
     }
 
-    private static String computeEffectiveStatus(
+    static String computeEffectiveStatus(
             String sessionStatus,
             UUID paymentId,
             String paymentStatus,
@@ -257,6 +267,18 @@ public class CheckoutInternalService {
             return "failed";
         }
         return "processing";
+    }
+
+    private static boolean isDuplicateMerchantReference(DataIntegrityViolationException ex) {
+        Throwable cursor = ex;
+        while (cursor != null) {
+            String msg = cursor.getMessage();
+            if (msg != null && msg.contains(DUPLICATE_REF_CONSTRAINT)) {
+                return true;
+            }
+            cursor = cursor.getCause();
+        }
+        return false;
     }
 
     private record SessionLookupRow(

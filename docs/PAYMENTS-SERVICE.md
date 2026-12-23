@@ -6,18 +6,21 @@ The payments service is a Java 21 / Spring Boot (`4.2.0`) service using **Spring
 
 For HTTP endpoint contracts, `curl` examples, error codes, and idempotency rules, see [docs/API.md](./API.md).
 
-## Schema (`V1`–`V3`)
+## Schema (`V1`–`V6`)
 
 | Table | Key Columns & Database-Enforced Rules |
 | --- | --- |
-| `merchants` | `id`, `name`, nullable `ledger_account_id` (partial unique index), `created_at` |
+| `merchants` | `id`, `name`, `display_name` (`V5`), `disabled_at` (`V5`), nullable `ledger_account_id` (partial unique index), `created_at` |
 | `api_keys` | `id`, `merchant_id`, `key_prefix` (unique), `key_hash` (`CHAR(64)` SHA-256 hex, unique), `created_at`, `revoked_at`. **No plaintext key column exists.** |
-| `payments` | `id`, `merchant_id`, optional `merchant_reference` (`UNIQUE (merchant_id, merchant_reference)`), `amount_paise` (`BIGINT CHECK > 0`), `currency` (`CHAR(3) CHECK = 'INR'`), `status` (`CHECK` in 5 states + `BEFORE UPDATE` transition trigger), `ledger_capture_journal_id`, `ledger_refund_journal_id`, `failure_reason`, `version`, timestamps. Keyset indexes added in `V2__payments_keyset_index.sql`. |
+| `payments` | `id`, `merchant_id`, optional `merchant_reference` (`UNIQUE (merchant_id, merchant_reference)`), `amount_paise` (`BIGINT CHECK > 0`), `currency` (`CHAR(3) CHECK = 'INR'`), `status` (`CHECK` in 5 states + `BEFORE UPDATE` transition trigger), `fee_payer` (`merchant`/`customer`, `V5`), `customer_fee_paise` (`V5`), `capture_mode` (`manual`/`automatic`, `V5`), `ledger_capture_journal_id`, `ledger_refund_journal_id`, `failure_reason`, `version`, timestamps. Keyset indexes added in `V2__payments_keyset_index.sql`. |
 | `payment_events` | `id`, `payment_id`, `actor`, `from_status`, `to_status`, `reason`, `created_at`. **Append-only** via `BEFORE UPDATE OR DELETE` and `BEFORE TRUNCATE` triggers. |
 | `idempotency_keys` | `id`, `merchant_id`, `key` (`UNIQUE (merchant_id, key)`), `request_hash`, `response_status`, `response_body`, `created_at`, `expires_at` (24h TTL with scheduled batched cleanup). |
 | `outbox_events` | `id`, `aggregate_type`, `aggregate_id`, `event_type`, `payload`, `status` (`PENDING`, `PUBLISHED`, `DEAD_LETTER`), `retry_count`, `next_attempt_at`, `last_error`, `created_at` |
 | `ledger_accounts` | Added in `V3`: caches global LedgerGuard account IDs (`CUSTOMER_CLEARING` / `RAYSPAY-CLEARING`, `PLATFORM_FEES` / `RAYSPAY-FEES`). |
 | `processor_events` | Added in `V3`: deduplicates simulator callbacks by `event_id` and stores `result`, `response_status`, and `response_body`. |
+| `webhook_endpoints` | Added in `V4`: stores merchant webhook URL, `hookmend_slug`, and `active` flag (one active endpoint per merchant in v1). |
+| `checkout_sessions` | Added in `V5`: stores hashed 32-byte token (`token_hash` unique), amount, `fee_payer`, `status`, `expires_at`, optional `payment_id`, `success_url`, `cancel_url`, and `client_reference`. |
+| `admin_audit_log` | Added in `V6`: **append-only** SHA-256 hash-chained log (`prev_hash`, `row_hash`) of admin actions and failed admin auth attempts. Triggers forbid `UPDATE`, `DELETE`, and `TRUNCATE`. |
 
 ## LedgerGuard Integration (`v1.0.1`)
 

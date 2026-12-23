@@ -246,7 +246,7 @@ Append-only hash-chained log of admin actions and failed admin auth attempts (pr
 ## Idempotency Rules
 
 - Scoped to `(merchant_id, Idempotency-Key)`.
-- Request hash is the SHA-256 of the canonical form of method, path, and normalized body (`amountPaise`, `currency`, `merchantReference`).
+- Request hash is the SHA-256 of the canonical form of method, path, and normalized body (`amountPaise`, `currency`, `feePayer`, `merchantReference`).
 - Reserved atomically with a PostgreSQL unique constraint (`INSERT ... ON CONFLICT (merchant_id, key) DO NOTHING` + `SELECT ... FOR UPDATE`) inside the same transaction as `payments`, `payment_events`, and `outbox_events`.
 - **Same key + same request:** Returns the stored status and body with header `Idempotent-Replayed: true` and creates no duplicate rows.
 - **Same key + different request:** Returns `422 IDEMPOTENCY_KEY_REUSED`.

@@ -170,4 +170,57 @@ describe("checkout server config and BFF", () => {
       message: "Payment service unavailable"
     });
   });
+
+  it("keeps /api/status polling rate limit separate from /api/pay", async () => {
+    const paymentsClient = {
+      lookup: vi.fn(),
+      pay: vi.fn().mockResolvedValue({
+        status: 202,
+        data: { status: "processing", paymentStatus: "created", replayed: false }
+      }),
+      status: vi.fn().mockResolvedValue({
+        status: 200,
+        data: { status: "open", paymentStatus: null, amount: 1000, fee: 0, total: 1000, feePayer: "merchant" }
+      })
+    };
+
+    const app = createApp({
+      config: {
+        internalSecret: SECRET,
+        publicBaseUrl: "http://127.0.0.1:3002",
+        ipRateLimitPerMinute: 100,
+        tokenRateLimitPerMinute: 1,
+        statusRateLimitPerMinute: 5,
+        maxConcurrentPolls: 10
+      },
+      paymentsClient,
+      qrGenerator: async () => "<svg></svg>"
+    });
+
+    await withServer(app, async (baseUrl) => {
+      for (let i = 0; i < 4; i++) {
+        expect((await fetch(`${baseUrl}/api/status?token=${VALID_TOKEN}`)).status).toBe(200);
+      }
+      const payRes = await fetch(`${baseUrl}/api/pay`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: VALID_TOKEN, method: "card", outcome: "approve" })
+      });
+      expect(payRes.status).toBe(202);
+    });
+  });
+
+  it("paymentsClient maps 409 DUPLICATE_MERCHANT_REFERENCE cleanly", async () => {
+    const client = createPaymentsClient({
+      baseUrl: "http://payments.test",
+      internalSecret: SECRET,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ code: "DUPLICATE_MERCHANT_REFERENCE", message: "dup" }), { status: 409 })
+    });
+
+    await expect(client.pay({ token: VALID_TOKEN, method: "card", outcome: "approve" })).rejects.toMatchObject({
+      status: 409,
+      code: "DUPLICATE_MERCHANT_REFERENCE"
+    });
+  });
 });

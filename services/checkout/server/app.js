@@ -19,7 +19,7 @@ function mapSessionDto(data, { qrDataUrl, sandboxUrl } = {}) {
     fee: Number(data?.fee || 0),
     total: Number(data?.total || 0),
     feePayer: data?.feePayer === "customer" ? "customer" : "merchant",
-    currency: data?.currency === "INR" ? "INR" : "INR",
+    currency: "INR",
     merchantDisplayName: typeof data?.merchantDisplayName === "string" ? data.merchantDisplayName : "Test Merchant",
     expiresAt: data?.expiresAt || null,
     allowedMethods: Array.isArray(data?.allowedMethods) ? data.allowedMethods : ["card", "upi", "netbanking"],
@@ -77,6 +77,18 @@ export function createApp({ config, paymentsClient, distDir, qrGenerator = QRCod
     message: { code: "RATE_LIMITED", message: "Too many requests for this checkout session" }
   });
 
+  const statusTokenLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: config.statusRateLimitPerMinute ?? Math.max(config.tokenRateLimitPerMinute ?? 60, 120),
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    keyGenerator: (req) => {
+      const tok = typeof req.query?.token === "string" ? req.query.token : req.body?.token;
+      return isValidToken(tok) ? `status:${tok}` : "status:invalid";
+    },
+    message: { code: "RATE_LIMITED", message: "Too many status requests for this checkout session" }
+  });
+
   let activePolls = 0;
   const maxConcurrentPolls = config.maxConcurrentPolls ?? 50;
 
@@ -84,9 +96,9 @@ export function createApp({ config, paymentsClient, distDir, qrGenerator = QRCod
     res.json({ status: "UP", service: "rays-checkout" });
   });
 
-  app.use("/api", express.json({ limit: config.bodyLimit || "8kb" }), ipLimiter, tokenLimiter);
+  app.use("/api", express.json({ limit: config.bodyLimit || "8kb" }), ipLimiter);
 
-  app.get("/api/session", async (req, res, next) => {
+  app.get("/api/session", tokenLimiter, async (req, res, next) => {
     try {
       const token = typeof req.query.token === "string" ? req.query.token.trim() : "";
       if (!isValidToken(token)) {
@@ -108,7 +120,7 @@ export function createApp({ config, paymentsClient, distDir, qrGenerator = QRCod
     }
   });
 
-  app.post("/api/pay", async (req, res, next) => {
+  app.post("/api/pay", tokenLimiter, async (req, res, next) => {
     try {
       const body = req.body;
       if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -138,7 +150,7 @@ export function createApp({ config, paymentsClient, distDir, qrGenerator = QRCod
     }
   });
 
-  app.get("/api/status", async (req, res, next) => {
+  app.get("/api/status", statusTokenLimiter, async (req, res, next) => {
     const token = typeof req.query.token === "string" ? req.query.token.trim() : "";
     if (!isValidToken(token)) {
       return res.status(404).json({ code: "NOT_FOUND", message: "Checkout session not found" });

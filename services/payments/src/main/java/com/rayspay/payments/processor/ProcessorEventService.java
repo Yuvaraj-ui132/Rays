@@ -6,6 +6,7 @@ import com.rayspay.payments.domain.PaymentEntity;
 import com.rayspay.payments.domain.PaymentRepository;
 import com.rayspay.payments.domain.PaymentStateMachine;
 import com.rayspay.payments.domain.PaymentStatus;
+import com.rayspay.payments.ledger.FeeCalculator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -105,13 +106,19 @@ public class ProcessorEventService {
                 );
             }
 
+            FeeCalculator.FeeBreakdown breakdown =
+                    FeeCalculator.calculateBreakdown(payment.getAmountPaise(), payment.getFeePayer());
             UUID outboxEventId = UUID.randomUUID();
             Map<String, Object> outboxPayload = new LinkedHashMap<>();
             outboxPayload.put("eventId", outboxEventId);
             outboxPayload.put("processorEventId", input.eventId());
             outboxPayload.put("paymentId", payment.getId());
             outboxPayload.put("merchantId", payment.getMerchantId());
-            outboxPayload.put("amountPaise", payment.getAmountPaise());
+            outboxPayload.put("amountPaise", breakdown.amountPaise());
+            outboxPayload.put("feePaise", breakdown.feePaise());
+            outboxPayload.put("totalPaise", breakdown.totalPaise());
+            outboxPayload.put("netToMerchantPaise", breakdown.netToMerchantPaise());
+            outboxPayload.put("feePayer", breakdown.feePayer());
             outboxPayload.put("currency", payment.getCurrency().trim());
             outboxPayload.put("status", targetStatus.dbValue());
             if (!succeeded && input.reason() != null && !input.reason().isBlank()) {

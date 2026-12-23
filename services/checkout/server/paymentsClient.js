@@ -60,6 +60,9 @@ export function createPaymentsClient({
       if (code === "SESSION_EXPIRED") {
         throw new UpstreamError(409, "SESSION_EXPIRED", "Checkout session has expired");
       }
+      if (code === "DUPLICATE_MERCHANT_REFERENCE") {
+        throw new UpstreamError(409, "DUPLICATE_MERCHANT_REFERENCE", "Duplicate client reference for this merchant");
+      }
       throw new UpstreamError(409, "SESSION_NOT_OPEN", "Checkout session is no longer open");
     }
     if (res.status === 400 || res.status === 422) {

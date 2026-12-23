@@ -20,7 +20,8 @@ import java.io.IOException;
 import java.util.Map;
 
 /**
- * Protects {@code /internal/**} endpoints using {@code X-Admin-Token} compared in constant time.
+ * Protects {@code /internal/**} (excluding HMAC-signed processor and checkout callbacks)
+ * and {@code /v1/admin/**} endpoints using {@code X-Admin-Token} compared in constant time.
  */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 10)

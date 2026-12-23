@@ -119,20 +119,26 @@ public class CheckoutSessionService {
         Instant now = Instant.now(clock);
         List<CheckoutSessionStatusResponse> rows = jdbcTemplate.query(
                 """
-                SELECT id, status, payment_id, amount_paise, currency, fee_payer, client_reference, expires_at, created_at
-                FROM checkout_sessions
-                WHERE id = ? AND merchant_id = ?
+                SELECT s.id, s.status, s.payment_id, s.amount_paise, s.currency, s.fee_payer,
+                       s.client_reference, s.expires_at, s.created_at, p.status AS payment_status
+                FROM checkout_sessions s
+                LEFT JOIN payments p ON p.id = s.payment_id
+                WHERE s.id = ? AND s.merchant_id = ?
                 """,
                 (rs, rowNum) -> {
-                    String status = rs.getString("status");
+                    UUID paymentId = rs.getObject("payment_id", UUID.class);
                     Instant expiresAt = rs.getTimestamp("expires_at").toInstant();
-                    if ("open".equals(status) && !expiresAt.isAfter(now)) {
-                        status = "expired";
-                    }
+                    String effectiveStatus = CheckoutInternalService.computeEffectiveStatus(
+                            rs.getString("status"),
+                            paymentId,
+                            rs.getString("payment_status"),
+                            expiresAt,
+                            now
+                    );
                     return new CheckoutSessionStatusResponse(
                             rs.getObject("id", UUID.class),
-                            status,
-                            rs.getObject("payment_id", UUID.class),
+                            effectiveStatus,
+                            paymentId,
                             rs.getLong("amount_paise"),
                             rs.getString("currency").trim(),
                             rs.getString("fee_payer"),

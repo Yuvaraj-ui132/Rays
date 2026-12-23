@@ -104,24 +104,44 @@ export default function App({ initialPath }) {
     }
   }, [route.view, fetchSession]);
 
-  // Poll status while session is open (waiting for phone QR action) or processing
+  // Poll status while session is open (waiting for phone QR action) or processing.
+  // Use slower polling while idle so open pages do not exhaust rate limits, and back off on 429.
   useEffect(() => {
     if (!route.token || !session) return;
     if (session.status !== "open" && session.status !== "processing") return;
     if (route.view === "sandbox") return;
 
-    const timer = setInterval(async () => {
+    let cancelled = false;
+    let timerId = null;
+    const baseDelayMs = session.status === "processing" ? 1500 : 2500;
+
+    async function pollOnce() {
+      if (cancelled) return;
+      let nextDelayMs = baseDelayMs;
       try {
         const res = await fetch(`/api/status?token=${encodeURIComponent(route.token)}`);
-        if (!res.ok) return;
-        const data = await res.json().catch(() => null);
-        if (!data) return;
-        setSession((prev) => (prev ? { ...prev, ...data } : data));
+        if (res.status === 429) {
+          const retryAfter = Number(res.headers?.get("retry-after"));
+          nextDelayMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 5000;
+        } else if (res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data && !cancelled) {
+            setSession((prev) => (prev ? { ...prev, ...data } : data));
+          }
+        }
       } catch {
-        // retry on next tick
+        nextDelayMs = Math.max(baseDelayMs, 3000);
       }
-    }, 1000);
-    return () => clearInterval(timer);
+      if (!cancelled) {
+        timerId = setTimeout(pollOnce, nextDelayMs);
+      }
+    }
+
+    timerId = setTimeout(pollOnce, baseDelayMs);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) clearTimeout(timerId);
+    };
   }, [route.token, route.view, session?.status]);
 
   async function submitPay(chosenMethod, chosenOutcome) {
