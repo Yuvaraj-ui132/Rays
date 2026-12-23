@@ -11,6 +11,10 @@ public record RefundResponse(
         String merchantReference,
         UUID ledgerCaptureJournalId,
         UUID ledgerRefundJournalId,
-        Instant updatedAt
+        Instant updatedAt,
+        long totalPaise,
+        long feePaise,
+        long netToMerchantPaise,
+        String feePayer
 ) {
 }

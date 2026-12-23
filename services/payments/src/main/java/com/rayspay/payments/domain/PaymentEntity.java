@@ -47,6 +47,15 @@ public class PaymentEntity {
     @Column(name = "failure_reason", length = 500)
     private String failureReason;
 
+    @Column(name = "fee_payer", nullable = false, length = 16, updatable = false)
+    private String feePayer = "merchant";
+
+    @Column(name = "customer_fee_paise", nullable = false, updatable = false)
+    private long customerFeePaise = 0L;
+
+    @Column(name = "capture_mode", nullable = false, length = 16, updatable = false)
+    private String captureMode = "manual";
+
     @Version
     @Column(name = "version", nullable = false)
     private long version;
@@ -126,6 +135,18 @@ public class PaymentEntity {
 
     public void setFailureReason(String failureReason) {
         this.failureReason = failureReason;
+    }
+
+    public String getFeePayer() {
+        return feePayer;
+    }
+
+    public long getCustomerFeePaise() {
+        return customerFeePaise;
+    }
+
+    public String getCaptureMode() {
+        return captureMode;
     }
 
     public long getVersion() {

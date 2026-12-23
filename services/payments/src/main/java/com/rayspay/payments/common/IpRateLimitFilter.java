@@ -15,7 +15,8 @@ import tools.jackson.databind.ObjectMapper;
 import java.io.IOException;
 
 /**
- * Single-instance per-IP rate limiter executed BEFORE merchant API key authentication on {@code /v1/**}.
+ * Single-instance per-IP rate limiter executed BEFORE authentication on {@code /v1/**}
+ * and admin bootstrap {@code /internal/merchants/**}.
  */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 5)
@@ -41,7 +42,8 @@ public class IpRateLimitFilter extends OncePerRequestFilter {
         if (contextPath != null && !contextPath.isEmpty() && path.startsWith(contextPath)) {
             path = path.substring(contextPath.length());
         }
-        return !(path.equals("/v1") || path.startsWith("/v1/"));
+        return !(path.equals("/v1") || path.startsWith("/v1/")
+                || path.equals("/internal/merchants") || path.startsWith("/internal/merchants/"));
     }
 
     @Override

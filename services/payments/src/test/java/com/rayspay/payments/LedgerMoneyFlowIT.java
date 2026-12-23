@@ -199,6 +199,7 @@ class LedgerMoneyFlowIT {
         registry.add("spring.datasource.password", PAYMENTS_PG::getPassword);
         registry.add("payments.admin-token", () -> TEST_ADMIN_TOKEN);
         registry.add("payments.processor-secret", () -> TEST_PROCESSOR_SECRET);
+        registry.add("payments.checkout.internal-secret", () -> "it-checkout-internal-secret-at-least-32-b!");
         registry.add("payments.simulator.shared-secret", () -> "it-simulator-hmac-secret-at-least-32-bytes!");
         registry.add("payments.hookmend.admin-token", () -> "it-hookmend-admin-token-at-least-32-chars!!");
         registry.add("payments.hookmend.ingest-secret", () -> "it-hookmend-ingest-secret-at-least-32-bytes");

@@ -2,10 +2,13 @@ package com.rayspay.payments.auth;
 
 import com.rayspay.payments.common.ApiError;
 import com.rayspay.payments.common.RequestIdFilter;
+import com.rayspay.payments.merchant.AdminAuditLogService;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.MediaType;
@@ -14,21 +17,29 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.util.Map;
 
 /**
- * Protects {@code /internal/**} endpoints using {@code X-Admin-Token} compared in constant time.
+ * Protects {@code /internal/**} (excluding HMAC-signed processor and checkout callbacks)
+ * and {@code /v1/admin/**} endpoints using {@code X-Admin-Token} compared in constant time.
  */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 10)
 public class AdminTokenFilter extends OncePerRequestFilter {
 
+    private static final Logger log = LoggerFactory.getLogger(AdminTokenFilter.class);
     public static final String ADMIN_TOKEN_HEADER = "X-Admin-Token";
 
     private final AdminTokenValidator adminTokenValidator;
+    private final AdminAuditLogService auditLogService;
     private final ObjectMapper objectMapper;
 
-    public AdminTokenFilter(AdminTokenValidator adminTokenValidator, ObjectMapper objectMapper) {
+    public AdminTokenFilter(
+            AdminTokenValidator adminTokenValidator,
+            AdminAuditLogService auditLogService,
+            ObjectMapper objectMapper) {
         this.adminTokenValidator = adminTokenValidator;
+        this.auditLogService = auditLogService;
         this.objectMapper = objectMapper;
     }
 
@@ -39,10 +50,12 @@ public class AdminTokenFilter extends OncePerRequestFilter {
         if (contextPath != null && !contextPath.isEmpty() && path.startsWith(contextPath)) {
             path = path.substring(contextPath.length());
         }
-        if (path.equals("/internal/processor-events") || path.startsWith("/internal/processor-events/")) {
+        if (path.equals("/internal/processor-events") || path.startsWith("/internal/processor-events/")
+                || path.equals("/internal/checkout") || path.startsWith("/internal/checkout/")) {
             return true;
         }
-        return !(path.equals("/internal") || path.startsWith("/internal/"));
+        return !(path.equals("/internal") || path.startsWith("/internal/")
+                || path.equals("/v1/admin") || path.startsWith("/v1/admin/"));
     }
 
     @Override
@@ -52,6 +65,7 @@ public class AdminTokenFilter extends OncePerRequestFilter {
             FilterChain filterChain) throws ServletException, IOException {
         String presentedToken = request.getHeader(ADMIN_TOKEN_HEADER);
         if (!adminTokenValidator.isValid(presentedToken)) {
+            recordAuthFailure(request);
             String requestId = RequestIdFilter.resolveRequestId(request);
             response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
             response.setContentType(MediaType.APPLICATION_JSON_VALUE);
@@ -60,5 +74,22 @@ public class AdminTokenFilter extends OncePerRequestFilter {
             return;
         }
         filterChain.doFilter(request, response);
+    }
+
+    private void recordAuthFailure(HttpServletRequest request) {
+        try {
+            auditLogService.recordIsolated(
+                    "anonymous",
+                    "admin.auth_failed",
+                    "auth",
+                    null,
+                    Map.of(
+                            "count", 1,
+                            "method", request.getMethod() == null ? "UNKNOWN" : request.getMethod()
+                    )
+            );
+        } catch (RuntimeException ex) {
+            log.warn("Failed to record admin auth failure audit count=1 type={}", ex.getClass().getSimpleName());
+        }
     }
 }

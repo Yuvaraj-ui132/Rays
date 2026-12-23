@@ -53,6 +53,11 @@ payments:
     shared-secret: ${SIMULATOR_SHARED_SECRET:}
     connect-timeout-ms: ${SIMULATOR_CONNECT_TIMEOUT_MS:2000}
     read-timeout-ms: ${SIMULATOR_READ_TIMEOUT_MS:5000}
+  checkout:
+    base-url: ${CHECKOUT_BASE_URL:http://127.0.0.1:3002}
+    internal-secret: ${CHECKOUT_INTERNAL_SECRET:}
+    session-ttl-minutes: ${CHECKOUT_SESSION_TTL_MINUTES:30}
+    min-amount-paise: 100
   hookmend:
     base-url: ${HOOKMEND_BASE_URL:http://127.0.0.1:3000}
     admin-token: ${HOOKMEND_ADMIN_TOKEN:}

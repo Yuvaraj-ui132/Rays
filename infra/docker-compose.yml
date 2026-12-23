@@ -98,6 +98,8 @@ services:
       PAYMENTS_PROCESSOR_SECRET: ${PAYMENTS_PROCESSOR_SECRET}
       SIMULATOR_BASE_URL: http://simulator:8082
       SIMULATOR_SHARED_SECRET: ${SIMULATOR_SHARED_SECRET}
+      CHECKOUT_BASE_URL: ${CHECKOUT_BASE_URL:-http://127.0.0.1:3002}
+      CHECKOUT_INTERNAL_SECRET: ${CHECKOUT_INTERNAL_SECRET}
       # Hookmend is not part of this Compose stack. Outbox relay is disabled by
       # default so events stay PENDING in outbox_events until Hookmend is wired.
       # HookmendClient still validates these two secrets at bean creation time.
@@ -118,6 +120,28 @@ services:
       timeout: 5s
       retries: 12
       start_period: 30s
+
+  checkout:
+    build:
+      context: ../services/checkout
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      payments:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${CHECKOUT_PORT:-3002}:3002"
+    environment:
+      PORT: 3002
+      PAYMENTS_BASE_URL: http://payments:8080
+      CHECKOUT_INTERNAL_SECRET: ${CHECKOUT_INTERNAL_SECRET}
+      CHECKOUT_PUBLIC_BASE_URL: ${CHECKOUT_BASE_URL:-http://127.0.0.1:3002}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3002/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
 
 volumes:
   rays_pgdata:

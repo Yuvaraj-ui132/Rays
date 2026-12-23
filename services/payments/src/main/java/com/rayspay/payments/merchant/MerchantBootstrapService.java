@@ -8,6 +8,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Map;
 
 /**
  * Bootstraps merchants and generates one-time test-mode API keys stored only as SHA-256 hashes.
@@ -20,15 +21,18 @@ public class MerchantBootstrapService {
     private final MerchantRepository merchantRepository;
     private final ApiKeyRepository apiKeyRepository;
     private final ApiKeyGenerator apiKeyGenerator;
+    private final AdminAuditLogService auditLogService;
     private final Clock clock = Clock.systemUTC();
 
     public MerchantBootstrapService(
             MerchantRepository merchantRepository,
             ApiKeyRepository apiKeyRepository,
-            ApiKeyGenerator apiKeyGenerator) {
+            ApiKeyGenerator apiKeyGenerator,
+            AdminAuditLogService auditLogService) {
         this.merchantRepository = merchantRepository;
         this.apiKeyRepository = apiKeyRepository;
         this.apiKeyGenerator = apiKeyGenerator;
+        this.auditLogService = auditLogService;
     }
 
     @Transactional
@@ -43,6 +47,14 @@ public class MerchantBootstrapService {
                 generated.keyHash(),
                 now
         ));
+
+        auditLogService.record(
+                "admin",
+                "merchant.created",
+                "merchant",
+                merchant.getId().toString(),
+                Map.of("name", merchant.getName(), "displayName", merchant.getName(), "keyPrefix", generated.keyPrefix())
+        );
 
         log.info("Bootstrapped merchantId={}", merchant.getId());
 

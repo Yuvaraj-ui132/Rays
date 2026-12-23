@@ -109,6 +109,7 @@ class PaymentConfirmIT {
         registry.add("spring.datasource.password", POSTGRES::getPassword);
         registry.add("payments.admin-token", () -> TEST_ADMIN_TOKEN);
         registry.add("payments.processor-secret", () -> "confirm-it-processor-secret-at-least-32-b!");
+        registry.add("payments.checkout.internal-secret", () -> "it-checkout-internal-secret-at-least-32-b!");
         registry.add("payments.ledger.jwt-secret", () -> "confirm-it-ledger-jwt-secret-at-least-32-b!");
         registry.add("payments.ledger.bootstrap-on-startup", () -> false);
         registry.add("payments.simulator.base-url", () -> stubBaseUrl);

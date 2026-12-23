@@ -10,6 +10,7 @@ public class PaymentsProperties {
     private int trustProxyHops = 0;
     private Ledger ledger = new Ledger();
     private Simulator simulator = new Simulator();
+    private Checkout checkout = new Checkout();
     private Hookmend hookmend = new Hookmend();
     private Webhooks webhooks = new Webhooks();
     private OutboxRelayProps outboxRelay = new OutboxRelayProps();
@@ -54,6 +55,14 @@ public class PaymentsProperties {
 
     public void setSimulator(Simulator simulator) {
         this.simulator = simulator;
+    }
+
+    public Checkout getCheckout() {
+        return checkout;
+    }
+
+    public void setCheckout(Checkout checkout) {
+        this.checkout = checkout;
     }
 
     public Hookmend getHookmend() {
@@ -171,6 +180,36 @@ public class PaymentsProperties {
 
         public void setReadTimeoutMs(int readTimeoutMs) {
             this.readTimeoutMs = readTimeoutMs;
+        }
+    }
+
+    public static class Checkout {
+        private String baseUrl = "http://127.0.0.1:3002";
+        private int sessionTtlMinutes = 30;
+        private long minAmountPaise = 100L;
+
+        public String getBaseUrl() {
+            return baseUrl;
+        }
+
+        public void setBaseUrl(String baseUrl) {
+            this.baseUrl = baseUrl;
+        }
+
+        public int getSessionTtlMinutes() {
+            return sessionTtlMinutes;
+        }
+
+        public void setSessionTtlMinutes(int sessionTtlMinutes) {
+            this.sessionTtlMinutes = sessionTtlMinutes;
+        }
+
+        public long getMinAmountPaise() {
+            return minAmountPaise;
+        }
+
+        public void setMinAmountPaise(long minAmountPaise) {
+            this.minAmountPaise = minAmountPaise;
         }
     }
 

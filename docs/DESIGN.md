@@ -18,7 +18,8 @@ Non-goals
 
 | Component | Location | Tech | Responsibility |
 | --- | --- | --- | --- |
-| **Payments service** | `services/payments` | Java 21, Spring Boot, PostgreSQL, Flyway | Public `/v1` API, merchant API keys, payment state machine, idempotency, LedgerGuard client, simulator client, and transactional outbox. |
+| **Payments service** | `services/payments` | Java 21, Spring Boot, PostgreSQL, Flyway | Public `/v1` API (payments, checkout sessions, fees, admin & hash-chained audit log), merchant API keys, payment state machine, idempotency, LedgerGuard client, simulator client, and transactional outbox. |
+| **Hosted checkout** | `services/checkout` | Node 20, Express 5, React 18, Vite 6.4.6 | Customer-facing hosted checkout page (`/c/:token`) with strict CSP, no card-number inputs, sandbox UPI QR page, and polling over HMAC-signed `/internal/checkout/*`. |
 | **Simulator** | `services/simulator` | Node 20, Express 5 | Acts as the bank: runs configurable test scenarios and sends HMAC-signed authorization callbacks to `payments`. |
 | **LedgerGuard** (external image) | `ghcr.io/yuvaraj-ui132/ledgerguard:v1.0.1` | Java 21, Spring Boot, PostgreSQL | Double-entry ledger core consumed over REST. Not copied into this repo. |
 | **Hookmend** (external, optional) | `ghcr.io/yuvaraj-ui132/hookmend:v1.0.0` | Node 20, Express 5, MongoDB, Redis | Optional webhook delivery gateway used in [Rayspay](https://github.com/Yuvaraj-ui132/Rayspay). Not started by Rays Compose. |
@@ -29,7 +30,7 @@ Non-goals
 - One currency in v1: `INR`. The currency code is stored on every record.
 - Every LedgerGuard journal has at least two postings and debits equal credits.
 - Ledger entries are append-only. Refunds create reversing entries instead of updating or deleting rows.
-- Capture takes a fake 2% platform fee, rounded half up in integer paise.
+- Capture takes a fake 2% platform fee, rounded half up in integer paise (`(amountPaise * 2 + 50) / 100`). With `fee_payer: "merchant"` (default), the customer pays `amountPaise` and the merchant receives `amountPaise - feePaise`; with `fee_payer: "customer"`, the customer pays `amountPaise + feePaise` and the merchant receives `amountPaise`.
 
 ## 4. Payment state machine
 

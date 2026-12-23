@@ -67,3 +67,18 @@ jobs:
             -f services/simulator/Dockerfile \
             services/simulator
           docker push "$IMAGE"
+
+      - name: Build and push rays-checkout image
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          IMAGE="ghcr.io/yuvaraj-ui132/rays-checkout:${TAG}"
+          docker build \
+            --provenance=false \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${TAG}" \
+            -t "$IMAGE" \
+            -f services/checkout/Dockerfile \
+            services/checkout
+          docker push "$IMAGE"

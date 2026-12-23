@@ -31,6 +31,10 @@ $simulatorSharedSecret = New-RandomHex 32
 while ($simulatorSharedSecret -eq $jwtSecret -or $simulatorSharedSecret -eq $auditSecret -or $simulatorSharedSecret -eq $paymentsProcessorSecret) {
     $simulatorSharedSecret = New-RandomHex 32
 }
+$checkoutInternalSecret = New-RandomHex 32
+while ($checkoutInternalSecret -eq $jwtSecret -or $checkoutInternalSecret -eq $auditSecret -or $checkoutInternalSecret -eq $paymentsProcessorSecret -or $checkoutInternalSecret -eq $simulatorSharedSecret) {
+    $checkoutInternalSecret = New-RandomHex 32
+}
 # Still required by HookmendClient startup validation even with OUTBOX_RELAY_ENABLED=false
 $hookmendAdminToken = New-RandomHex 32
 $rayspayIngestSecret = New-RandomHex 32
@@ -63,6 +67,10 @@ RAYSPAY_INGEST_SECRET=$rayspayIngestSecret
 
 SIMULATOR_SHARED_SECRET=$simulatorSharedSecret
 SIMULATOR_SEED=rayspay-default-seed
+
+CHECKOUT_PORT=3002
+CHECKOUT_BASE_URL=http://127.0.0.1:3002
+CHECKOUT_INTERNAL_SECRET=$checkoutInternalSecret
 "@
 
 # Write LF-normalized UTF-8 without BOM so Docker Compose parses cleanly

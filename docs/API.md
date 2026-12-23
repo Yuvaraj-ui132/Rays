@@ -22,6 +22,7 @@ Creates a test payment in status `created`, appends an audit row (`from: null` �
   - `amountPaise` (required integer, `1` to `PAYMENTS_MAX_AMOUNT_PAISE`, default `10000000`)
   - `currency` (optional, must be `"INR"`)
   - `merchantReference` (optional, `1–128` chars matching `[A-Za-z0-9_.:-]`, unique per merchant)
+  - `fee_payer` (optional, `"merchant"` or `"customer"`; defaults to `"merchant"`)
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/payments \
@@ -40,9 +41,24 @@ Response (`201 Created`):
   "amountPaise": 10000,
   "currency": "INR",
   "merchantReference": "order-1001",
-  "createdAt": "2026-12-19T03:30:00.123456Z"
+  "createdAt": "2026-12-19T03:30:00.123456Z",
+  "feePaise": 200,
+  "totalPaise": 10000,
+  "netToMerchantPaise": 9800,
+  "feePayer": "merchant"
 }
 ```
+
+#### Fee Calculation & Rounding Rule
+
+All amounts are integer paise. Platform fee is 2% rounded half up: `feePaise = (amountPaise * 2 + 50) / 100`.
+
+| `fee_payer` | Customer pays (`totalPaise`) | Fee (`feePaise`) | Merchant receives (`netToMerchantPaise`) | Example (`amountPaise = 10000`) |
+| --- | --- | --- | --- | --- |
+| `"merchant"` (default) | `amountPaise` | `(amountPaise * 2 + 50) / 100` | `amountPaise - feePaise` | `10000` / `200` / `9800` |
+| `"customer"` | `amountPaise + feePaise` | `(amountPaise * 2 + 50) / 100` | `amountPaise` | `10200` / `200` / `10000` |
+
+When `amountPaise < 25`, `feePaise` rounds to `0` and the platform fee leg is omitted from the ledger journal (2-leg journal). The four fee fields (`feePaise`, `totalPaise`, `netToMerchantPaise`, `feePayer`) are additive on payment, capture, and refund responses; omitting `fee_payer` preserves previous behavior.
 
 ### Confirm Payment — `POST /v1/payments/{id}/confirm`
 
@@ -72,11 +88,11 @@ Response (`202 Accepted`):
 ### Capture Payment — `POST /v1/payments/{id}/capture`
 
 Moves an `authorized` payment to `captured` by posting a single balanced `PAYMENT` journal to LedgerGuard `v1.0.1` (`Idempotency-Key` and `referenceId` set to `capture:<paymentId>`):
-- `DEBIT` customer clearing (`ASSET`) for `amountPaise`
-- `CREDIT` merchant payable (`LIABILITY`) for `amountPaise - feePaise`
+- `DEBIT` customer clearing (`ASSET`) for `totalPaise`
+- `CREDIT` merchant payable (`LIABILITY`) for `netToMerchantPaise`
 - `CREDIT` platform fees (`REVENUE`) for `feePaise` (omitted when `feePaise == 0`, producing a 2-leg journal)
 
-Platform fee is integer arithmetic, 2% rounded half up in paise: `feePaise = (amountPaise * 2 + 50) / 100`.
+See **Fee Calculation & Rounding Rule** above for `"merchant"` vs `"customer"` fee modes.
 
 - **Required headers:** `Authorization: Bearer rk_test_xxx`, `Idempotency-Key`
 - **Body:** Optional (empty or `{}`; any unknown fields are rejected with `400`).
@@ -99,13 +115,16 @@ Response (`200 OK`):
   "currency": "INR",
   "merchantReference": "order-1001",
   "ledgerCaptureJournalId": "a7d1a9f0-2e11-4f3b-8e2a-5b0c7c7e2e5a",
-  "updatedAt": "2026-12-19T03:31:00.123456Z"
+  "updatedAt": "2026-12-19T03:31:00.123456Z",
+  "totalPaise": 10000,
+  "netToMerchantPaise": 9800,
+  "feePayer": "merchant"
 }
 ```
 
 ### Refund Payment — `POST /v1/payments/{id}/refunds`
 
-Executes a full refund of a `captured` payment via LedgerGuard's two-step reversal workflow (request by `rayspay-payments`, approval by `rayspay-sandbox-approver` with deterministic approval `Idempotency-Key` `refund:<paymentId>`).
+Executes a full refund of a `captured` payment via LedgerGuard's two-step reversal workflow (request by `rayspay-payments`, approval by `rayspay-sandbox-approver` with deterministic approval `Idempotency-Key` `refund:<paymentId>`). All capture journal legs are reversed, returning the full `totalPaise` that the customer paid.
 
 - **Required headers:** `Authorization: Bearer rk_test_xxx`, `Idempotency-Key`
 - **Body:** Optional (empty or `{}`; any unknown fields are rejected with `400`).
@@ -127,7 +146,11 @@ Response (`201 Created`):
   "merchantReference": "order-1001",
   "ledgerCaptureJournalId": "a7d1a9f0-2e11-4f3b-8e2a-5b0c7c7e2e11",
   "ledgerRefundJournalId": "b8e2b0a1-3f22-4a4c-9f3b-6c1d8e9f3f6b",
-  "updatedAt": "2026-12-19T03:32:00.123456Z"
+  "updatedAt": "2026-12-19T03:32:00.123456Z",
+  "totalPaise": 10000,
+  "feePaise": 200,
+  "netToMerchantPaise": 9800,
+  "feePayer": "merchant"
 }
 ```
 
@@ -183,12 +206,47 @@ Response (`200 OK`):
 }
 ```
 
+### Hosted Checkout Sessions — `/v1/checkout/sessions`
+
+Creates and reads hosted checkout sessions for the authenticated merchant. See [docs/CHECKOUT.md](./CHECKOUT.md) for the full customer flow and threat model.
+
+- **`POST /v1/checkout/sessions`** (`Authorization: Bearer rk_test_xxx`, optional `Idempotency-Key`):
+  - Body: `amount` (required integer `100`–`10000000` paise by default), optional `currency` (`"INR"`), optional `success_url`, optional `cancel_url` (`http://` or `https://` only, no userinfo, max `2048` chars), optional `client_reference` (`[A-Za-z0-9_.:-]{1,64}`), optional `fee_payer` (`"merchant"` or `"customer"`, default `"merchant"`).
+  - Returns `201 Created` with `{ id, url, status, amount, currency, fee_payer, client_reference, expires_at, created_at }`. The opaque 32-byte `base64url` token in `url = ${CHECKOUT_BASE_URL}/c/<token>` is returned **once**; only its SHA-256 hash is stored. Sessions expire after 30 minutes by default.
+- **`GET /v1/checkout/sessions/{id}`** (`Authorization: Bearer rk_test_xxx`):
+  - Returns `200 OK` with `{ id, status, payment_id, amount, currency, fee_payer, client_reference, expires_at, created_at }`. Scoped to the calling merchant; another merchant's session returns `404`.
+
+### Internal Checkout Endpoints — `/internal/checkout/*`
+
+Called only by `services/checkout`. Protected by HMAC-SHA256 using `CHECKOUT_INTERNAL_SECRET` over `"<timestamp>.<requestId>.<rawBody>"` (headers `X-Rayspay-Timestamp` in Unix seconds within `±300` s, `X-Rayspay-Request-Id`, `X-Rayspay-Signature`).
+
+- `POST /internal/checkout/lookup` — body `{ "token": "..." }`. Returns safe display fields (`status`, `amount`, `fee`, `total`, `feePayer`, `currency`, `merchantDisplayName`, `expiresAt`, `allowedMethods`, `clientReference`, `paymentStatus`, `failureReason`, `successUrl`, `cancelUrl`).
+- `POST /internal/checkout/pay` — body `{ "token": "...", "method": "card" | "upi" | "netbanking", "outcome": "approve" | "decline" | "timeout" }`. Atomically locks the session row, creates at most one payment with `capture_mode = 'automatic'`, and triggers the simulator (`approve` → `success`, `decline` → `insufficient_funds`, `timeout` → `bank_timeout`). Returns `202` (or `200` with `replayed: true` if already started). Expired or non-open sessions return `409`.
+- `POST /internal/checkout/status` — body `{ "token": "..." }`. Returns current session and payment status for polling.
+
+### Multi-Merchant Admin API — `/v1/admin/merchants`
+
+Protected by `X-Admin-Token: <PAYMENTS_ADMIN_TOKEN>` (constant-time compare, fail closed, rate-limited per IP). Every action and failed admin authentication attempt is recorded in `admin_audit_log` (without secret values).
+
+- `GET /v1/admin/merchants` — list merchants (`id`, `name`, `displayName`, `status`, `disabledAt`, `activeKeyPrefix`, `createdAt`).
+- `POST /v1/admin/merchants` — body `{ "name": "...", "displayName": "..." }` (`displayName` optional). Returns `201` with `merchantId`, `name`, `displayName`, `apiKey` (shown once), `keyPrefix`, `status`, `createdAt`.
+- `POST /v1/admin/merchants/{id}/rotate-key` — immediately revokes active keys for the merchant and returns a new `rk_test_` `apiKey` once (`merchantId`, `apiKey`, `keyPrefix`, `rotatedAt`).
+- `POST /v1/admin/merchants/{id}/disable` — disables the merchant; disabled merchants receive the same generic `401 UNAUTHORIZED` as unknown API keys.
+- `POST /v1/admin/merchants/{id}/enable` — re-enables a disabled merchant.
+
+### Admin Audit Log — `/v1/admin/audit`
+
+Append-only hash-chained log of admin actions and failed admin auth attempts (protected by `X-Admin-Token`). Database triggers block `UPDATE`, `DELETE`, and `TRUNCATE` on `admin_audit_log`.
+
+- `GET /v1/admin/audit?limit=&before=` — newest-first list (`limit` `1`–`200`, default `50`; optional `before` row id). Each row includes `id`, `at`, `actor`, `action`, `targetType`, `targetId`, `details`, `prevHash`, and `rowHash`.
+- `GET /v1/admin/audit/verify` — recomputes the full SHA-256 chain from the genesis hash and returns `{ "ok": true, "firstBrokenId": null, "count": N }` (or `{ "ok": false, "firstBrokenId": <id>, "count": N }` if broken).
+
 ---
 
 ## Idempotency Rules
 
 - Scoped to `(merchant_id, Idempotency-Key)`.
-- Request hash is the SHA-256 of the canonical form of method, path, and normalized body (`amountPaise`, `currency`, `merchantReference`).
+- Request hash is the SHA-256 of the canonical form of method, path, and normalized body (`amountPaise`, `currency`, `feePayer`, `merchantReference`).
 - Reserved atomically with a PostgreSQL unique constraint (`INSERT ... ON CONFLICT (merchant_id, key) DO NOTHING` + `SELECT ... FOR UPDATE`) inside the same transaction as `payments`, `payment_events`, and `outbox_events`.
 - **Same key + same request:** Returns the stored status and body with header `Idempotent-Replayed: true` and creates no duplicate rows.
 - **Same key + different request:** Returns `422 IDEMPOTENCY_KEY_REUSED`.
@@ -211,6 +269,8 @@ Response (`200 OK`):
 | `409` | `IDEMPOTENCY_IN_PROGRESS` | Another request with the same `Idempotency-Key` is still completing (`Retry-After` header set) |
 | `409` | `INVALID_PAYMENT_STATE` | Operation not allowed in the payment's current status (e.g. capture before `authorized`, refund before `captured`, or duplicate capture/refund) |
 | `409` | `INVALID_STATE_TRANSITION` | Payment state transition rejected by the state machine |
+| `409` | `SESSION_EXPIRED` | Checkout session has expired |
+| `409` | `SESSION_NOT_OPEN` | Checkout session is no longer open |
 | `413` | `PAYLOAD_TOO_LARGE` | Request body exceeds `16 KB` |
 | `415` | `UNSUPPORTED_MEDIA_TYPE` | `Content-Type` is not `application/json` |
 | `422` | `IDEMPOTENCY_KEY_REUSED` | `Idempotency-Key` reused with a different request payload |
