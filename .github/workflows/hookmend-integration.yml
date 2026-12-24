@@ -1,0 +1,184 @@
+name: Hookmend v2.0.0 Integration
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  hookmend-integration:
+    name: Hookmend v2.0.0 Integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout Rays
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Checkout Hookmend v2.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Yuvaraj-ui132/hookmend
+          ref: v2.0.0
+          path: hookmend
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+
+      - name: Install Hookmend dependencies
+        working-directory: hookmend
+        run: npm ci
+
+      - name: Generate masked throwaway secrets
+        run: |
+          HM_ADMIN_TOKEN="$(openssl rand -hex 32)"
+          HM_INGEST_SECRET="$(openssl rand -hex 32)"
+          HM_OUTGOING_SECRET="$(openssl rand -hex 32)"
+          echo "::add-mask::${HM_ADMIN_TOKEN}"
+          echo "::add-mask::${HM_INGEST_SECRET}"
+          echo "::add-mask::${HM_OUTGOING_SECRET}"
+
+          bash scripts/gen-dev-secrets.sh
+          # Align Rays' Hookmend secrets with the freshly generated throwaway secrets
+          sed -i "/^HOOKMEND_ADMIN_TOKEN=/d" .env
+          sed -i "/^RAYSPAY_INGEST_SECRET=/d" .env
+          sed -i "/^OUTBOX_RELAY_ENABLED=/d" .env
+          sed -i "/^HOOKMEND_BASE_URL=/d" .env
+          sed -i "/^PAYMENTS_ALLOW_INSECURE_WEBHOOKS=/d" .env
+          {
+            echo "HOOKMEND_ADMIN_TOKEN=${HM_ADMIN_TOKEN}"
+            echo "RAYSPAY_INGEST_SECRET=${HM_INGEST_SECRET}"
+            echo "OUTBOX_RELAY_ENABLED=true"
+            echo "HOOKMEND_BASE_URL=http://host.docker.internal:3005"
+            echo "PAYMENTS_ALLOW_INSECURE_WEBHOOKS=true"
+            echo "SIMULATOR_DELAY_SUCCESS_MS=200"
+            echo "SIMULATOR_DELAY_INSUFFICIENT_FUNDS_MS=200"
+          } >> .env
+
+          # Export masked secrets to subsequent steps
+          echo "ADMIN_API_TOKEN=${HM_ADMIN_TOKEN}" >> "$GITHUB_ENV"
+          echo "RAYSPAY_INGEST_SECRET=${HM_INGEST_SECRET}" >> "$GITHUB_ENV"
+          echo "OUTGOING_SIGNING_SECRET=${HM_OUTGOING_SECRET}" >> "$GITHUB_ENV"
+
+      - name: Start Hookmend infra (Mongo rs0 + Redis)
+        run: docker compose -f hookmend/infra/docker-compose.yml up -d --wait
+
+      - name: Start Hookmend API, worker, and simulator receiver
+        run: |
+          mkdir -p ci-logs
+          export NODE_ENV=test
+          export MONGODB_URI="mongodb://127.0.0.1:27017/hookmend?directConnection=true"
+          export REDIS_URL="redis://127.0.0.1:6379"
+          export PORT=3000
+          export ALLOW_PRIVATE_DOWNSTREAM=true
+          export TIMESTAMP_TOLERANCE_SECONDS=300
+          export PROCESS_EVENT_ATTEMPTS=3
+          export PROCESS_EVENT_BACKOFF_BASE_MS=200
+          export PROCESS_EVENT_BACKOFF_MAX_MS=1000
+          export OUTGOING_SIGNING_SECRET="${OUTGOING_SIGNING_SECRET}"
+          export ADMIN_API_TOKEN="${ADMIN_API_TOKEN}"
+          export RAYSPAY_INGEST_SECRET="${RAYSPAY_INGEST_SECRET}"
+
+          PORT=4001 node hookmend/packages/simulator/src/receiver.js > ci-logs/receiver.log 2>&1 &
+          echo $! > ci-logs/receiver.pid
+
+          node hookmend/packages/api/src/main.js > ci-logs/hookmend-api.log 2>&1 &
+          echo $! > ci-logs/hookmend-api.pid
+
+          node hookmend/packages/worker/src/main.js > ci-logs/hookmend-worker.log 2>&1 &
+          echo $! > ci-logs/hookmend-worker.pid
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/health | grep -q '"status":"ok"'; then
+              echo "Hookmend API is healthy."
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "::error::Hookmend API failed to become healthy"
+              exit 1
+            fi
+            sleep 1
+          done
+
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:4001/__stats > /dev/null; then
+              echo "Hookmend simulator receiver is healthy."
+              break
+            fi
+            if [ "$i" -eq 20 ]; then
+              echo "::error::Hookmend simulator receiver failed to become healthy"
+              exit 1
+            fi
+            sleep 1
+          done
+
+      - name: Start Rays Compose stack with OUTBOX_RELAY_ENABLED=true
+        run: |
+          cat <<'EOF' > docker-compose.hookmend-ci.yml
+          services:
+            payments:
+              extra_hosts:
+                - "host.docker.internal:host-gateway"
+              environment:
+                PAYMENTS_ALLOW_INSECURE_WEBHOOKS: "true"
+                OUTBOX_RELAY_ENABLED: "true"
+                HOOKMEND_BASE_URL: "http://host.docker.internal:3005"
+                OUTBOX_RELAY_INTERVAL_MS: "250"
+                OUTBOX_RELAY_BACKOFF_BASE_MS: "250"
+                OUTBOX_RELAY_BACKOFF_MAX_MS: "1000"
+          EOF
+          docker compose --env-file .env -f infra/docker-compose.yml -f docker-compose.hookmend-ci.yml up -d --wait
+
+      - name: Run Hookmend v2.0.0 end-to-end integration script
+        run: node scripts/e2e-hookmend.mjs
+
+      - name: Collect and redact logs
+        if: always()
+        run: |
+          mkdir -p ci-logs
+          if [ -f .env ]; then
+            docker compose --env-file .env -f infra/docker-compose.yml logs --no-color > ci-logs/rays-stack.log 2>&1 || true
+          fi
+          docker compose -f hookmend/infra/docker-compose.yml logs --no-color > ci-logs/hookmend-infra.log 2>&1 || true
+          for f in ci-logs/*.log; do
+            [ -f "$f" ] || continue
+            if [ -f .env ]; then
+              while IFS='=' read -r k v; do
+                case "$k" in
+                  *SECRET*|*TOKEN*|*PASSWORD*)
+                    if [ -n "$v" ]; then
+                      sed -i "s|${v}|[REDACTED]|g" "$f" || true
+                    fi
+                    ;;
+                esac
+              done < .env
+            fi
+            for v in "$ADMIN_API_TOKEN" "$RAYSPAY_INGEST_SECRET" "$OUTGOING_SIGNING_SECRET"; do
+              if [ -n "$v" ]; then
+                sed -i "s|${v}|[REDACTED]|g" "$f" || true
+              fi
+            done
+          done
+
+      - name: Upload redacted logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hookmend-integration-logs
+          path: ci-logs/*.log
+
+      - name: Tear down services and containers
+        if: always()
+        run: |
+          for p in ci-logs/*.pid; do
+            [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null || true
+          done
+          docker compose --env-file .env -f infra/docker-compose.yml -f docker-compose.hookmend-ci.yml down -v || true
+          docker compose -f hookmend/infra/docker-compose.yml down -v || true
+          rm -f .env docker-compose.hookmend-ci.yml
