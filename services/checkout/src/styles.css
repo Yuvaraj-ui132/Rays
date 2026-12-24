@@ -77,23 +77,8 @@ body {
 }
 
 .brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
   font-weight: 700;
   font-size: 1.1rem;
-}
-
-.brand-logo {
-  height: 28px;
-  width: auto;
-  display: block;
-}
-
-.brand-suffix {
-  font-weight: 600;
-  font-size: 0.95rem;
-  color: var(--muted);
 }
 
 .theme-btn {

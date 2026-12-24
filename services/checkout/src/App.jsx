@@ -1,6 +1,4 @@
 import React, { useEffect, useState, useCallback } from "react";
-import logoLight from "./assets/rayspay-logo-light.png";
-import logoDark from "./assets/rayspay-logo-dark.png";
 
 const TEST_CARDS = [
   { id: "visa-test", label: "Test Visa (simulated)" },
@@ -187,14 +185,7 @@ export default function App({ initialPath }) {
         TEST MODE - fake money. Never enter real card or bank details.
       </div>
       <header className="topbar">
-        <span className="brand">
-          <img
-            src={theme === "dark" ? logoDark : logoLight}
-            alt="Rayspay"
-            className="brand-logo"
-          />
-          <span className="brand-suffix">Checkout</span>
-        </span>
+        <span className="brand">Rays Checkout</span>
         <button
           type="button"
           className="theme-btn"

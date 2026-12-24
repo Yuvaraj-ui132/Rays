@@ -1,11 +1,3 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/rayspay-logo-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/rayspay-logo-light.png" />
-    <img src="./docs/assets/rayspay-logo-light.png" alt="Rayspay" width="280" />
-  </picture>
-</p>
-
 # Rays
 
 The gateway of a test-mode, fake-money payment simulator.
