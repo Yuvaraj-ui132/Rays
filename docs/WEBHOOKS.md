@@ -1,8 +1,8 @@
-# Merchant Webhooks (`hookmend v1.0.0`)
+# Merchant Webhooks (`hookmend v2.0.0`)
 
-> **Note for Rays:** `hookmend` and the demo `merchant-receiver` are not included in this repository's Docker Compose stack. Webhook delivery is wired and demonstrated in the [Rayspay](https://github.com/Yuvaraj-ui132/Rayspay) repository. In Rays, `infra/docker-compose.yml` sets `OUTBOX_RELAY_ENABLED=false` so the `payments` service starts without `hookmend` and keeps events as `PENDING` rows in `outbox_events`.
+> **Note for Rays:** `hookmend` and the demo `merchant-receiver` are not included in this repository's Docker Compose stack. Webhook delivery is wired and demonstrated in the [Rayspay](https://github.com/Yuvaraj-ui132/Rayspay) repository and verified in CI against `hookmend v2.0.0`. In Rays, `infra/docker-compose.yml` sets `OUTBOX_RELAY_ENABLED=false` so the `payments` service starts without `hookmend` and keeps events as `PENDING` rows in `outbox_events`.
 
-> **TEST MODE ONLY — FAKE MONEY.** Webhooks are delivered through `ghcr.io/yuvaraj-ui132/hookmend:v1.0.0` (single-container API + BullMQ worker, MongoDB 7 `rs0`, Redis 7).
+> **TEST MODE ONLY — FAKE MONEY.** Webhooks are delivered through `hookmend v2.0.0` (API + BullMQ worker, MongoDB 7 `rs0`, Redis 7).
 
 ## 1. Registering an Endpoint
 
@@ -17,18 +17,42 @@ curl -sS -X POST http://127.0.0.1:8080/v1/webhook-endpoints \
 ```
 
 - **URL rules:** `https://` only unless `PAYMENTS_ALLOW_INSECURE_WEBHOOKS=true` (local demo stack only), no embedded credentials, no `#fragment`, max `2048` characters, and checked by `RealCardDataGuard`.
-- **Backing source:** `services/payments` creates or updates a `hookmend` source with slug `m-<merchantId>` (`38` chars, fitting hookmend `v1.0.0`'s 41-char limit), adapter `generic-hmac`, and shared env var name `RAYSPAY_INGEST_SECRET`.
+- **Backing source:** `services/payments` creates or updates a `hookmend` source with slug `m-<merchantId>` (`38` chars, fitting hookmend's 41-char limit), adapter `generic-hmac`, and shared env var name `RAYSPAY_INGEST_SECRET`, then provisions draft-07 JSON Schemas for all five event types via `POST /api/schemas` (`409 SCHEMA_EXISTS` treated as success).
 - **Manage:** `GET /v1/webhook-endpoints` lists caller endpoints; `DELETE /v1/webhook-endpoints/{id}` soft-deactivates the endpoint and its hookmend source.
 
-## 2. Event Types & Example Payloads
+## 2. Event Types & Payload Contract
 
-Delivery is **at-least-once** and events **may arrive out of order** (especially during retries). Deduplicate by `eventId` (and the `x-hookmend-event-id` header). Every payload includes `event`, `eventId`, `paymentId`, `occurredAt`, and payment metadata (never secrets or keys).
+Delivery is **at-least-once** and events **may arrive out of order** (especially during retries). Deduplicate by `eventId` (and the `x-hookmend-event-id` header). Every payload is a JSON object carrying a string `event` field (never secrets or keys).
 
 - `payment.created`
 - `payment.authorized`
 - `payment.failed`
 - `payment.captured`
 - `payment.refunded`
+
+**Core fields (required on all five events):**
+
+| Field | JSON Type | Notes |
+| --- | --- | --- |
+| `event` | `string` | One of the five event types above |
+| `eventId` | `string` | Outbox event UUID |
+| `paymentId` | `string` | Payment UUID |
+| `merchantId` | `string` | Merchant UUID |
+| `amountPaise` | `integer` | Base payment amount in integer paise |
+| `feePaise` | `integer` | Platform fee (2% half-up) in integer paise |
+| `totalPaise` | `integer` | Total customer charge in integer paise |
+| `netToMerchantPaise` | `integer` | Net merchant credit in integer paise |
+| `feePayer` | `string` | `"merchant"` or `"customer"` |
+| `currency` | `string` | `"INR"` |
+| `status` | `string` | Payment status matching the event |
+| `occurredAt` | `string` | ISO-8601 UTC timestamp |
+| `createdAt` | `string` | ISO-8601 UTC timestamp |
+
+**Event-specific optional fields:**
+- `payment.authorized`, `payment.failed`: `processorEventId` (`string`)
+- `payment.failed`: `reason` (`string`, included when non-blank)
+- `payment.captured`: `ledgerCaptureJournalId` (`string`), `netPaise` (`integer`, **deprecated optional** legacy alias for `netToMerchantPaise`)
+- `payment.refunded`: `ledgerCaptureJournalId` (`string`), `ledgerRefundJournalId` (`string`)
 
 Example `payment.captured` payload (placeholders only):
 
@@ -41,6 +65,9 @@ Example `payment.captured` payload (placeholders only):
   "amountPaise": 10000,
   "feePaise": 200,
   "netPaise": 9800,
+  "totalPaise": 10000,
+  "netToMerchantPaise": 9800,
+  "feePayer": "merchant",
   "currency": "INR",
   "status": "captured",
   "ledgerCaptureJournalId": "a7d1a9f0-2e11-4f3b-8e2a-5b0c7c7e2e5a",
@@ -49,7 +76,30 @@ Example `payment.captured` payload (placeholders only):
 }
 ```
 
-## 3. Outgoing Headers & Signature Verification
+## 3. Hookmend Ingest Contract (`generic-hmac`, `v2.0.0`)
+
+Rays sends `POST /ingest/m-<merchantId>` to Hookmend with:
+- `content-type: application/json`
+- `x-gateway-timestamp`: integer Unix epoch **milliseconds** (accepted within `±300 s`)
+- `x-gateway-delivery-id`: unique id matching `^[A-Za-z0-9_-]{8,128}$` (Rays uses the `outbox_events.id` UUID, 36 chars, stable across retries)
+- `x-gateway-signature`: `sha256=<64-char-lowercase-hex>` computed as:
+  `HMAC-SHA256(secret, "${timestampMs}.${deliveryId}.${rawBody}")`
+- JSON object body containing a string field `event` (the event type)
+
+Responses: `200` = accepted or duplicate, `401` = bad signature or replay (rejected / stale timestamp / tampered delivery id), other `4xx` = rejected.
+
+### Fixed Synthetic Test Vector
+
+Shared reference vector verified by `HookmendClientTest`:
+- `secret`: `synthetic-hookmend-test-secret-0123456789`
+- `timestampMs`: `1700000000000`
+- `deliveryId`: `0b5c7c7e-2e5a-4f3b-8e2a-6d1a9f0c2e11`
+- `rawBody`: `{"event":"payment.captured","amountPaise":10000}`
+- signed string: `1700000000000.0b5c7c7e-2e5a-4f3b-8e2a-6d1a9f0c2e11.{"event":"payment.captured","amountPaise":10000}`
+- expected hex: `12ec489d48442d54950f2dc6d0b1fb3e1702c2c08ea3bfdbe854cf6b29e1ab2e`
+- `x-gateway-signature`: `sha256=12ec489d48442d54950f2dc6d0b1fb3e1702c2c08ea3bfdbe854cf6b29e1ab2e`
+
+## 4. Outgoing Headers & Signature Verification
 
 Hookmend sends a `POST` with:
 - `content-type: application/json`
@@ -105,14 +155,14 @@ boolean verify(String secret, String tsMs, String eventId, byte[] rawBody, Strin
 }
 ```
 
-## 4. Retries, Dead-Letter & Ordering
+## 5. Retries, Dead-Letter & Ordering
 
-- **Payments outbox relay → hookmend:** Claims `PENDING` rows with `FOR UPDATE SKIP LOCKED`, signs with `x-gateway-timestamp` (**milliseconds**), `x-gateway-delivery-id` (the outbox row UUID, no dots), and `x-gateway-signature`. Retries network errors, `429`, and `5xx` with exponential backoff + jitter up to `OUTBOX_RELAY_MAX_ATTEMPTS` (`10`) before `DEAD_LETTER`. Non-retryable `4xx` moves to `DEAD_LETTER` immediately. Hookmend's `200 { ok: true, deduplicated: true }` counts as `PUBLISHED`. Merchants without an active endpoint have rows marked `PUBLISHED` with `last_error = "no_endpoint"`.
+- **Payments outbox relay → hookmend:** Claims `PENDING` rows with `FOR UPDATE SKIP LOCKED`, signs with `x-gateway-timestamp` (**milliseconds**), `x-gateway-delivery-id` (the outbox row UUID, matching `^[A-Za-z0-9_-]{8,128}$`), and `x-gateway-signature` (`sha256=<hex>` over `${timestampMs}.${deliveryId}.${rawBody}`). Retries network errors, `429`, and `5xx` with exponential backoff + jitter up to `OUTBOX_RELAY_MAX_ATTEMPTS` (`10`) before `DEAD_LETTER`. Non-retryable `4xx` (including `401`) moves to `DEAD_LETTER` immediately. Hookmend's `200 { ok: true, deduplicated: true }` counts as `PUBLISHED`. Merchants without an active endpoint have rows marked `PUBLISHED` with `last_error = "no_endpoint"`.
 - **Hookmend → merchant:** Retries `5xx`, `408`, `429`, and network errors up to `PROCESS_EVENT_ATTEMPTS` (`5`) with exponential backoff (`1 s` base, `30 s` max). `3xx` redirects, SSRF blocks, and other `4xx` move straight to `dead` (replayable via `POST /api/events/:id/requeue` on hookmend).
 
-## 5. Sandbox Limits (v1)
+## 6. Sandbox Limits
 
 > **WARNING — LOCAL DEMO ONLY.**
-> - **One shared outgoing signing secret:** Hookmend `v1.0.0` uses a single global `OUTGOING_SIGNING_SECRET` for all merchants (per-merchant outgoing secrets require a future hookmend feature).
-> - **One shared ingest secret env var:** All merchant sources share `RAYSPAY_INGEST_SECRET`.
-> - **`ALLOW_PRIVATE_DOWNSTREAM=true` and `PAYMENTS_ALLOW_INSECURE_WEBHOOKS=true`** are enabled **only** in the local Docker Compose demo stack so hookmend can deliver to `http://merchant-receiver:4001`. **Never enable either setting on a public deployment.**
+> - **One shared outgoing signing secret:** Global `OUTGOING_SIGNING_SECRET` is used by default (per-merchant outgoing secrets are supported optionally via `OUTGOING_SECRETS_KEY` in Hookmend `v2.0.0`, not yet wired in Rays).
+> - **One shared ingest secret env var:** All merchant sources share `RAYSPAY_INGEST_SECRET` (known limitation; per-merchant ingest secrets are on the roadmap).
+> - **`ALLOW_PRIVATE_DOWNSTREAM=true` and `PAYMENTS_ALLOW_INSECURE_WEBHOOKS=true`** are enabled **only** in local/CI isolated demo stacks so hookmend can deliver to `http://merchant-receiver:4001` or the simulator receiver. **Never enable either setting on a public deployment.**

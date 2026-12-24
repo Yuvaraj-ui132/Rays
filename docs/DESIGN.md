@@ -22,7 +22,7 @@ Non-goals
 | **Hosted checkout** | `services/checkout` | Node 20, Express 5, React 18, Vite 6.4.6 | Customer-facing hosted checkout page (`/c/:token`) with strict CSP, no card-number inputs, sandbox UPI QR page, and polling over HMAC-signed `/internal/checkout/*`. |
 | **Simulator** | `services/simulator` | Node 20, Express 5 | Acts as the bank: runs configurable test scenarios and sends HMAC-signed authorization callbacks to `payments`. |
 | **LedgerGuard** (external image) | `ghcr.io/yuvaraj-ui132/ledgerguard:v1.0.1` | Java 21, Spring Boot, PostgreSQL | Double-entry ledger core consumed over REST. Not copied into this repo. |
-| **Hookmend** (external, optional) | `ghcr.io/yuvaraj-ui132/hookmend:v1.0.0` | Node 20, Express 5, MongoDB, Redis | Optional webhook delivery gateway used in [Rayspay](https://github.com/Yuvaraj-ui132/Rayspay). Not started by Rays Compose. |
+| **Hookmend** (external, optional) | `hookmend v2.0.0` | Node 20, Express 5, MongoDB, Redis | Optional webhook delivery gateway used in [Rayspay](https://github.com/Yuvaraj-ui132/Rayspay) and tested in CI against `v2.0.0`. Not started by Rays Compose. |
 
 ## 3. Money rules
 
@@ -76,7 +76,7 @@ Allowed transitions:
 
 - Every state change writes an outbox row into `outbox_events` in the same database transaction.
 - When `OUTBOX_RELAY_ENABLED=false` (the default in Rays Compose), `payments` starts normally without Hookmend and leaves rows as `PENDING` in `outbox_events`.
-- When Hookmend is running and `OUTBOX_RELAY_ENABLED=true`, `OutboxRelay` claims `PENDING` rows with `FOR UPDATE SKIP LOCKED` and posts them to `POST /ingest/m-<merchantId>` on Hookmend, signed with `HMAC-SHA256("<timestampMs>.<deliveryId>.<rawBody>")` (`x-gateway-timestamp`, `x-gateway-delivery-id`, `x-gateway-signature`).
+- When Hookmend (`v2.0.0`) is running and `OUTBOX_RELAY_ENABLED=true`, `OutboxRelay` claims `PENDING` rows with `FOR UPDATE SKIP LOCKED` and posts them to `POST /ingest/m-<merchantId>` on Hookmend with `x-gateway-timestamp` (integer ms, `±300 s`), `x-gateway-delivery-id` (matching `^[A-Za-z0-9_-]{8,128}$`), and `x-gateway-signature` (`"sha256=" + hex HMAC-SHA256(secret, "${timestampMs}.${deliveryId}.${rawBody}")`). JSON bodies carry a string `event` field. `200` = accepted or duplicate, `401` = bad signature or replay, other `4xx` = rejected.
 - Webhook registration, delivery retries, and the demo merchant receiver are shown in [Rayspay](https://github.com/Yuvaraj-ui132/Rayspay). See [docs/WEBHOOKS.md](./WEBHOOKS.md) for the contract.
 
 ## 8. API and idempotency

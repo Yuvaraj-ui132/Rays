@@ -27,15 +27,17 @@ import java.security.GeneralSecurityException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 /**
- * REST client for hookmend {@code v1.0.0} admin API and {@code generic-hmac} ingest endpoint.
+ * REST client for Hookmend {@code v2.0.0} admin API and {@code generic-hmac} ingest endpoint.
  * Signs ingest payloads with {@code HMAC-SHA256(secret, "<timestampMs>.<deliveryId>.<rawBody>")}
- * where timestamp is Unix epoch milliseconds (per hookmend docs/INTEGRATION.md).
+ * where timestamp is Unix epoch milliseconds and delivery ID matches {@code ^[A-Za-z0-9_-]{8,128}$}.
  * Never logs admin tokens, ingest secrets, signatures, or response bodies.
  */
 @Component
@@ -112,7 +114,7 @@ public class HookmendClient {
     }
 
     /**
-     * Slug format approved to satisfy hookmend v1.0.0 SLUG_RE (/^[a-z0-9][a-z0-9-]{1,40}$/, max 41 chars).
+     * Slug format approved to satisfy Hookmend SLUG_RE (/^[a-z0-9][a-z0-9-]{1,40}$/, max 41 chars).
      * {@code "m-" + UUID} is 38 characters.
      */
     public static String sourceSlugForMerchant(UUID merchantId) {
@@ -141,7 +143,8 @@ public class HookmendClient {
             patchBody.put("downstreamUrl", downstreamUrl);
             patchBody.put("active", true);
             HttpResponse<String> patchResp = sendAdmin(
-                    "PATCH", "/api/sources/" + existingId, objectMapper.writeValueAsString(patchBody));
+                    "PATCH", "/api/sources/" + encodePathSegment(existingId),
+                    objectMapper.writeValueAsString(patchBody));
             if (patchResp.statusCode() == 200) {
                 return parseSource(patchResp.body(), slug);
             }
@@ -153,12 +156,71 @@ public class HookmendClient {
     }
 
     public void deactivateSource(String hookmendSourceId) {
-        HttpResponse<String> resp = sendAdmin("DELETE", "/api/sources/" + hookmendSourceId, null);
+        HttpResponse<String> resp = sendAdmin("DELETE", "/api/sources/" + encodePathSegment(hookmendSourceId), null);
         if (resp.statusCode() == 200 || resp.statusCode() == 204 || resp.statusCode() == 404) {
             return;
         }
         log.warn("Hookmend source DELETE failed status={}", resp.statusCode());
         throw unavailable();
+    }
+
+    /**
+     * Provisions a single JSON Schema (draft-07) on Hookmend via {@code POST /api/schemas}.
+     * Treats {@code 409 SCHEMA_EXISTS} as idempotent success. Never throws or logs tokens/bodies.
+     */
+    public SchemaProvisionResult provisionSchema(String sourceId, String eventType, Map<String, Object> schema) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("sourceId", sourceId);
+        body.put("eventType", eventType);
+        body.put("schema", schema);
+
+        HttpResponse<String> resp;
+        try {
+            resp = sendAdmin("POST", "/api/schemas", objectMapper.writeValueAsString(body));
+        } catch (ApiException ex) {
+            return SchemaProvisionResult.FAILED;
+        }
+        int status = resp.statusCode();
+        if (status == 200 || status == 201) {
+            return SchemaProvisionResult.CREATED;
+        }
+        if (status == 409 && isSchemaExistsError(resp.body())) {
+            return SchemaProvisionResult.ALREADY_EXISTS;
+        }
+        log.warn("Hookmend schema POST failed status={} eventType={}", status, eventType);
+        return SchemaProvisionResult.FAILED;
+    }
+
+    public SchemaProvisionSummary provisionAllSchemas(String sourceId) {
+        int created = 0;
+        int alreadyExists = 0;
+        List<String> failedTypes = new ArrayList<>();
+        for (String eventType : PaymentEventSchemas.EVENT_TYPES) {
+            SchemaProvisionResult result =
+                    provisionSchema(sourceId, eventType, PaymentEventSchemas.buildSchema(eventType));
+            switch (result) {
+                case CREATED -> created++;
+                case ALREADY_EXISTS -> alreadyExists++;
+                case FAILED -> failedTypes.add(eventType);
+            }
+        }
+        return new SchemaProvisionSummary(created, alreadyExists, failedTypes.size(), List.copyOf(failedTypes));
+    }
+
+    private boolean isSchemaExistsError(String body) {
+        if (body == null || body.isBlank()) {
+            return false;
+        }
+        try {
+            JsonNode json = objectMapper.readTree(body);
+            if (json == null || !json.isObject()) {
+                return false;
+            }
+            return "SCHEMA_EXISTS".equals(json.path("code").asString())
+                    || "SCHEMA_EXISTS".equals(json.path("error").asString());
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 
     public IngestOutcome ingestEvent(String slug, UUID deliveryId, String rawJsonBody) {
@@ -168,7 +230,7 @@ public class HookmendClient {
         String signature = "sha256=" + signIngest(timestampMs, deliveryIdStr, rawBytes);
 
         HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(baseUrl + "/ingest/" + URLEncoder.encode(slug, StandardCharsets.UTF_8)))
+                .uri(URI.create(baseUrl + "/ingest/" + encodePathSegment(slug)))
                 .timeout(readTimeout)
                 .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
                 .header(HttpHeaders.ACCEPT, MediaType.APPLICATION_JSON_VALUE)
@@ -274,9 +336,27 @@ public class HookmendClient {
         }
     }
 
+    static String encodePathSegment(String segment) {
+        return URLEncoder.encode(segment, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
     private static ApiException unavailable() {
         return new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "WEBHOOK_GATEWAY_UNAVAILABLE",
                 "Webhook gateway unavailable");
+    }
+
+    public enum SchemaProvisionResult {
+        CREATED,
+        ALREADY_EXISTS,
+        FAILED
+    }
+
+    public record SchemaProvisionSummary(
+            int created,
+            int alreadyExists,
+            int failed,
+            List<String> failedEventTypes
+    ) {
     }
 
     public record HookmendSource(String id, String slug, boolean active) {
