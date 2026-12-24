@@ -107,25 +107,61 @@ function startProxy() {
         return;
       }
 
-      try {
-        const headers = {};
-        for (const [k, v] of Object.entries(req.headers)) {
-          if (k === "host" || k === "content-length" || k === "connection") continue;
-          if (typeof v === "string") headers[k] = v;
-        }
-        const upstream = await fetch(`${HOOKMEND_URL}${urlPath}`, {
+      const HOP_BY_HOP = new Set([
+        "host",
+        "content-length",
+        "connection",
+        "upgrade",
+        "http2-settings",
+        "keep-alive",
+        "transfer-encoding",
+        "te",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "trailer",
+        "expect"
+      ]);
+      const headers = {};
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (HOP_BY_HOP.has(k.toLowerCase())) continue;
+        if (typeof v === "string") headers[k] = v;
+      }
+      if (bodyBuf.length > 0) {
+        headers["content-length"] = String(bodyBuf.length);
+      }
+
+      const hookmendParsed = new URL(HOOKMEND_URL);
+      const proxyReq = http.request(
+        {
+          hostname: hookmendParsed.hostname,
+          port: hookmendParsed.port || 80,
+          path: urlPath,
           method: req.method,
-          headers,
-          body: req.method === "GET" || req.method === "HEAD" ? undefined : bodyBuf
-        });
-        const respBuf = Buffer.from(await upstream.arrayBuffer());
-        const outHeaders = { "content-type": upstream.headers.get("content-type") || "application/json" };
-        res.writeHead(upstream.status, outHeaders);
-        res.end(respBuf);
-      } catch {
+          headers
+        },
+        (proxyRes) => {
+          const respChunks = [];
+          proxyRes.on("data", (c) => respChunks.push(c));
+          proxyRes.on("end", () => {
+            const respBuf = Buffer.concat(respChunks);
+            const outHeaders = {
+              "content-type": proxyRes.headers["content-type"] || "application/json",
+              "content-length": String(respBuf.length)
+            };
+            res.writeHead(proxyRes.statusCode || 502, outHeaders);
+            res.end(respBuf);
+          });
+        }
+      );
+      proxyReq.on("error", (err) => {
+        console.error("PROXY_ERROR:", req.method, urlPath, err?.code || err?.message);
         res.writeHead(502, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "PROXY_ERROR" }));
+      });
+      if (bodyBuf.length > 0) {
+        proxyReq.write(bodyBuf);
       }
+      proxyReq.end();
     });
   });
 
