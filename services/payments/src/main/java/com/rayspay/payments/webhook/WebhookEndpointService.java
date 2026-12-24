@@ -2,6 +2,8 @@ package com.rayspay.payments.webhook;
 
 import com.rayspay.payments.api.IdempotencyHelper;
 import com.rayspay.payments.common.ApiException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -25,6 +27,8 @@ import java.util.UUID;
  */
 @Service
 public class WebhookEndpointService {
+
+    private static final Logger log = LoggerFactory.getLogger(WebhookEndpointService.class);
 
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
@@ -61,6 +65,15 @@ public class WebhookEndpointService {
 
         // Sync with hookmend first; if unreachable, throws 503 and rolls back tx (nothing stored).
         HookmendClient.HookmendSource source = hookmendClient.upsertMerchantSource(merchantId, validatedUrl);
+
+        // Provision draft-07 event schemas idempotently; failures do not lose the source.
+        HookmendClient.SchemaProvisionSummary schemaSummary = hookmendClient.provisionAllSchemas(source.id());
+        if (schemaSummary.failed() > 0) {
+            log.warn(
+                    "Hookmend schema provisioning incomplete sourceId={} created={} existing={} failed={}",
+                    source.id(), schemaSummary.created(), schemaSummary.alreadyExists(), schemaSummary.failed()
+            );
+        }
 
         jdbcTemplate.update(
                 """
@@ -151,7 +164,37 @@ public class WebhookEndpointService {
         );
     }
 
+    /**
+     * Backfills draft-07 event schemas on Hookmend for every active merchant source.
+     * Safe to run repeatedly because {@code 409 SCHEMA_EXISTS} is treated as success.
+     */
+    public BackfillResult backfillSchemas() {
+        List<String> sourceIds = jdbcTemplate.query(
+                "SELECT DISTINCT hookmend_source_id FROM webhook_endpoints WHERE active = TRUE ORDER BY hookmend_source_id ASC",
+                (rs, rowNum) -> rs.getString("hookmend_source_id")
+        );
+        int created = 0;
+        int alreadyExists = 0;
+        int failed = 0;
+        for (String sourceId : sourceIds) {
+            HookmendClient.SchemaProvisionSummary summary = hookmendClient.provisionAllSchemas(sourceId);
+            created += summary.created();
+            alreadyExists += summary.alreadyExists();
+            failed += summary.failed();
+            if (summary.failed() > 0) {
+                log.warn(
+                        "Hookmend schema backfill incomplete sourceId={} created={} existing={} failed={}",
+                        sourceId, summary.created(), summary.alreadyExists(), summary.failed()
+                );
+            }
+        }
+        return new BackfillResult(sourceIds.size(), created, alreadyExists, failed);
+    }
+
     private record EndpointRow(UUID id, String hookmendSourceId, boolean active) {
+    }
+
+    public record BackfillResult(int sourcesProcessed, int created, int alreadyExists, int failed) {
     }
 
     public record WebhookEndpointResponse(

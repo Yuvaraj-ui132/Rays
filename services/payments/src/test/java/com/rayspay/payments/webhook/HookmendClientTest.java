@@ -14,7 +14,9 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -111,6 +113,88 @@ class HookmendClientTest {
             assertThat(capturedRawUris).anyMatch(u -> u.equals("/api/sources/src%2Fa%3Fb%23c%25d"));
             assertThat(capturedRawUris.stream().filter(u -> u.equals("/api/sources/src%2Fa%3Fb%23c%25d")).count())
                     .isEqualTo(2L);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void paymentEventSchemasUseDraft07CoreRequiredAndAdditionalPropertiesTrue() {
+        assertThat(PaymentEventSchemas.EVENT_TYPES).containsExactly(
+                "payment.created",
+                "payment.authorized",
+                "payment.failed",
+                "payment.captured",
+                "payment.refunded"
+        );
+        for (String eventType : PaymentEventSchemas.EVENT_TYPES) {
+            Map<String, Object> schema = PaymentEventSchemas.buildSchema(eventType);
+            assertThat(schema.get("$schema")).isEqualTo("http://json-schema.org/draft-07/schema#");
+            assertThat(schema.get("type")).isEqualTo("object");
+            assertThat(schema.get("additionalProperties")).isEqualTo(true);
+            assertThat(schema.get("required")).isEqualTo(PaymentEventSchemas.CORE_REQUIRED_FIELDS);
+
+            @SuppressWarnings("unchecked")
+            Map<String, Object> props = (Map<String, Object>) schema.get("properties");
+            assertThat(props.keySet()).containsAll(PaymentEventSchemas.CORE_REQUIRED_FIELDS);
+        }
+        @SuppressWarnings("unchecked")
+        Map<String, Object> capturedProps =
+                (Map<String, Object>) PaymentEventSchemas.buildSchema("payment.captured").get("properties");
+        assertThat(capturedProps).containsKeys("ledgerCaptureJournalId", "netPaise");
+        @SuppressWarnings("unchecked")
+        List<String> capturedRequired =
+                (List<String>) PaymentEventSchemas.buildSchema("payment.captured").get("required");
+        assertThat(capturedRequired).doesNotContain("ledgerCaptureJournalId", "netPaise");
+    }
+
+    @Test
+    void provisionAllSchemasHandlesCreatedExistsAndFailureWithoutThrowing() throws Exception {
+        AtomicInteger callIdx = new AtomicInteger(0);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/schemas", ex -> {
+            int i = callIdx.incrementAndGet();
+            int status;
+            String body;
+            if (i == 1) {
+                status = 201;
+                body = "{\"_id\":\"sch1\"}";
+            } else if (i == 2) {
+                status = 409;
+                body = "{\"error\":\"SCHEMA_EXISTS\"}";
+            } else if (i == 3) {
+                status = 409;
+                body = "{\"code\":\"SCHEMA_EXISTS\"}";
+            } else if (i == 4) {
+                status = 500;
+                body = "{\"error\":\"DB_ERR\"}";
+            } else {
+                status = 201;
+                body = "{\"_id\":\"sch5\"}";
+            }
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(status, bytes.length);
+            ex.getResponseBody().write(bytes);
+            ex.close();
+        });
+        server.start();
+        try {
+            HookmendClient client = new HookmendClient(
+                    "http://127.0.0.1:" + server.getAddress().getPort(),
+                    "synthetic-admin-token-0123456789",
+                    VECTOR_SECRET,
+                    "RAYSPAY_INGEST_SECRET",
+                    2000,
+                    2000,
+                    new ObjectMapper(),
+                    Clock.systemUTC()
+            );
+            HookmendClient.SchemaProvisionSummary summary = client.provisionAllSchemas("src-123");
+            assertThat(summary.created()).isEqualTo(2);
+            assertThat(summary.alreadyExists()).isEqualTo(2);
+            assertThat(summary.failed()).isEqualTo(1);
+            assertThat(summary.failedEventTypes()).containsExactly("payment.captured");
         } finally {
             server.stop(0);
         }

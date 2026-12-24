@@ -76,9 +76,11 @@ class WebhookAndOutboxIT {
     private static final Map<String, String> SOURCES_BY_SLUG = new ConcurrentHashMap<>();
     private static final Map<String, String> SOURCE_URLS_BY_ID = new ConcurrentHashMap<>();
     private static final Set<String> SEEN_DELIVERIES = ConcurrentHashMap.newKeySet();
+    private static final Set<String> SCHEMAS_BY_SOURCE_AND_TYPE = ConcurrentHashMap.newKeySet();
     private static final List<IngestCall> INGEST_CALLS = Collections.synchronizedList(new ArrayList<>());
     private static final AtomicInteger ADMIN_CALL_COUNT = new AtomicInteger(0);
     private static final AtomicInteger STUB_ADMIN_STATUS = new AtomicInteger(0);
+    private static final AtomicInteger STUB_SCHEMA_STATUS = new AtomicInteger(0);
     private static final AtomicInteger STUB_INGEST_STATUS = new AtomicInteger(200);
     private static final ObjectMapper STUB_MAPPER = new ObjectMapper();
 
@@ -96,6 +98,7 @@ class WebhookAndOutboxIT {
     static void startStub() throws IOException {
         stubServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         stubServer.createContext("/api/sources", WebhookAndOutboxIT::handleAdminSources);
+        stubServer.createContext("/api/schemas", WebhookAndOutboxIT::handleAdminSchemas);
         stubServer.createContext("/ingest/", WebhookAndOutboxIT::handleIngest);
         stubServer.setExecutor(Executors.newCachedThreadPool());
         stubServer.start();
@@ -115,6 +118,7 @@ class WebhookAndOutboxIT {
         SEEN_DELIVERIES.clear();
         ADMIN_CALL_COUNT.set(0);
         STUB_ADMIN_STATUS.set(0);
+        STUB_SCHEMA_STATUS.set(0);
         STUB_INGEST_STATUS.set(200);
     }
 
@@ -171,6 +175,34 @@ class WebhookAndOutboxIT {
         }
         if ("DELETE".equals(method) && path.startsWith("/api/sources/")) {
             sendJson(ex, 200, Map.of("ok", true));
+            return;
+        }
+        sendJson(ex, 404, Map.of("error", "NOT_FOUND"));
+    }
+
+    private static void handleAdminSchemas(HttpExchange ex) throws IOException {
+        String auth = ex.getRequestHeaders().getFirst("Authorization");
+        if (!("Bearer " + TEST_HM_ADMIN).equals(auth)) {
+            sendJson(ex, 401, Map.of("error", "UNAUTHORIZED"));
+            return;
+        }
+        int forced = STUB_SCHEMA_STATUS.get();
+        if (forced != 0) {
+            sendJson(ex, forced, Map.of("error", "FORCED_SCHEMA_ERR"));
+            return;
+        }
+        String method = ex.getRequestMethod();
+        String raw = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        if ("POST".equals(method)) {
+            JsonNode body = STUB_MAPPER.readTree(raw);
+            String sourceId = body.get("sourceId").asString();
+            String eventType = body.get("eventType").asString();
+            String key = sourceId + ":" + eventType;
+            if (!SCHEMAS_BY_SOURCE_AND_TYPE.add(key)) {
+                sendJson(ex, 409, Map.of("error", "SCHEMA_EXISTS"));
+                return;
+            }
+            sendJson(ex, 201, Map.of("_id", UUID.randomUUID().toString(), "sourceId", sourceId, "eventType", eventType));
             return;
         }
         sendJson(ex, 404, Map.of("error", "NOT_FOUND"));
@@ -488,5 +520,58 @@ class WebhookAndOutboxIT {
         pool.shutdown();
         assertThat(totalPublished).isEqualTo(6);
         assertThat(INGEST_CALLS).hasSize(6);
+    }
+
+    @Test
+    void schemasAreProvisionedIdempotentlySurviveFailureAndBackfill(CapturedOutput output) throws Exception {
+        SCHEMAS_BY_SOURCE_AND_TYPE.clear();
+        MerchantCreds m1 = bootstrapMerchant();
+        MerchantCreds m2 = bootstrapMerchant();
+
+        // Register m1 -> all 5 schemas created on Hookmend
+        mockMvc.perform(post("/v1/webhook-endpoints")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m1.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, "sch-1-" + UUID.randomUUID())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://example.com/m1\"}"))
+                .andExpect(status().isCreated());
+        String src1 = jdbcTemplate.queryForObject(
+                "SELECT hookmend_source_id FROM webhook_endpoints WHERE merchant_id = ? AND active = TRUE",
+                String.class, m1.id());
+        assertThat(SCHEMAS_BY_SOURCE_AND_TYPE).hasSize(5);
+        assertThat(SCHEMAS_BY_SOURCE_AND_TYPE.stream().filter(k -> k.startsWith(src1 + ":")).count()).isEqualTo(5L);
+
+        // Register m2 while /api/schemas returns 500 -> source row MUST still be saved
+        STUB_SCHEMA_STATUS.set(500);
+        mockMvc.perform(post("/v1/webhook-endpoints")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m2.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, "sch-2-" + UUID.randomUUID())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://example.com/m2\"}"))
+                .andExpect(status().isCreated());
+        String src2 = jdbcTemplate.queryForObject(
+                "SELECT hookmend_source_id FROM webhook_endpoints WHERE merchant_id = ? AND active = TRUE",
+                String.class, m2.id());
+        assertThat(src2).isNotBlank();
+        assertThat(SCHEMAS_BY_SOURCE_AND_TYPE.stream().filter(k -> k.startsWith(src2 + ":")).count()).isZero();
+
+        // Backfill once Hookmend recovers -> m1 schemas count as alreadyExists, m2 schemas created
+        STUB_SCHEMA_STATUS.set(0);
+        MvcResult backfillRes = mockMvc.perform(post("/v1/admin/webhooks/backfill-schemas")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, TEST_ADMIN_TOKEN))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode bf = objectMapper.readTree(backfillRes.getResponse().getContentAsString());
+        assertThat(bf.get("sourcesProcessed").asInt()).isGreaterThanOrEqualTo(2);
+        assertThat(bf.get("created").asInt()).isGreaterThanOrEqualTo(5);
+        assertThat(bf.get("alreadyExists").asInt()).isGreaterThanOrEqualTo(5);
+        assertThat(bf.get("failed").asInt()).isZero();
+        assertThat(SCHEMAS_BY_SOURCE_AND_TYPE.stream().filter(k -> k.startsWith(src1 + ":")).count()).isEqualTo(5L);
+        assertThat(SCHEMAS_BY_SOURCE_AND_TYPE.stream().filter(k -> k.startsWith(src2 + ":")).count()).isEqualTo(5L);
+
+        assertThat(output.getAll())
+                .doesNotContain(TEST_HM_ADMIN)
+                .doesNotContain(TEST_HM_INGEST)
+                .doesNotContain(TEST_ADMIN_TOKEN);
     }
 }

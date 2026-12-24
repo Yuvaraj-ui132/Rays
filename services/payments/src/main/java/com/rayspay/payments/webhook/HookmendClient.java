@@ -27,8 +27,10 @@ import java.security.GeneralSecurityException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -162,6 +164,65 @@ public class HookmendClient {
         throw unavailable();
     }
 
+    /**
+     * Provisions a single JSON Schema (draft-07) on Hookmend via {@code POST /api/schemas}.
+     * Treats {@code 409 SCHEMA_EXISTS} as idempotent success. Never throws or logs tokens/bodies.
+     */
+    public SchemaProvisionResult provisionSchema(String sourceId, String eventType, Map<String, Object> schema) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("sourceId", sourceId);
+        body.put("eventType", eventType);
+        body.put("schema", schema);
+
+        HttpResponse<String> resp;
+        try {
+            resp = sendAdmin("POST", "/api/schemas", objectMapper.writeValueAsString(body));
+        } catch (ApiException ex) {
+            return SchemaProvisionResult.FAILED;
+        }
+        int status = resp.statusCode();
+        if (status == 200 || status == 201) {
+            return SchemaProvisionResult.CREATED;
+        }
+        if (status == 409 && isSchemaExistsError(resp.body())) {
+            return SchemaProvisionResult.ALREADY_EXISTS;
+        }
+        log.warn("Hookmend schema POST failed status={} eventType={}", status, eventType);
+        return SchemaProvisionResult.FAILED;
+    }
+
+    public SchemaProvisionSummary provisionAllSchemas(String sourceId) {
+        int created = 0;
+        int alreadyExists = 0;
+        List<String> failedTypes = new ArrayList<>();
+        for (String eventType : PaymentEventSchemas.EVENT_TYPES) {
+            SchemaProvisionResult result =
+                    provisionSchema(sourceId, eventType, PaymentEventSchemas.buildSchema(eventType));
+            switch (result) {
+                case CREATED -> created++;
+                case ALREADY_EXISTS -> alreadyExists++;
+                case FAILED -> failedTypes.add(eventType);
+            }
+        }
+        return new SchemaProvisionSummary(created, alreadyExists, failedTypes.size(), List.copyOf(failedTypes));
+    }
+
+    private boolean isSchemaExistsError(String body) {
+        if (body == null || body.isBlank()) {
+            return false;
+        }
+        try {
+            JsonNode json = objectMapper.readTree(body);
+            if (json == null || !json.isObject()) {
+                return false;
+            }
+            return "SCHEMA_EXISTS".equals(json.path("code").asString())
+                    || "SCHEMA_EXISTS".equals(json.path("error").asString());
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
     public IngestOutcome ingestEvent(String slug, UUID deliveryId, String rawJsonBody) {
         String deliveryIdStr = deliveryId.toString();
         String timestampMs = String.valueOf(Instant.now(clock).toEpochMilli());
@@ -282,6 +343,20 @@ public class HookmendClient {
     private static ApiException unavailable() {
         return new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "WEBHOOK_GATEWAY_UNAVAILABLE",
                 "Webhook gateway unavailable");
+    }
+
+    public enum SchemaProvisionResult {
+        CREATED,
+        ALREADY_EXISTS,
+        FAILED
+    }
+
+    public record SchemaProvisionSummary(
+            int created,
+            int alreadyExists,
+            int failed,
+            List<String> failedEventTypes
+    ) {
     }
 
     public record HookmendSource(String id, String slug, boolean active) {
