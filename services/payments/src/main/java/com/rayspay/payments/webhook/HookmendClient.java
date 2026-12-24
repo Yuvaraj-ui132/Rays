@@ -141,7 +141,8 @@ public class HookmendClient {
             patchBody.put("downstreamUrl", downstreamUrl);
             patchBody.put("active", true);
             HttpResponse<String> patchResp = sendAdmin(
-                    "PATCH", "/api/sources/" + existingId, objectMapper.writeValueAsString(patchBody));
+                    "PATCH", "/api/sources/" + encodePathSegment(existingId),
+                    objectMapper.writeValueAsString(patchBody));
             if (patchResp.statusCode() == 200) {
                 return parseSource(patchResp.body(), slug);
             }
@@ -153,7 +154,7 @@ public class HookmendClient {
     }
 
     public void deactivateSource(String hookmendSourceId) {
-        HttpResponse<String> resp = sendAdmin("DELETE", "/api/sources/" + hookmendSourceId, null);
+        HttpResponse<String> resp = sendAdmin("DELETE", "/api/sources/" + encodePathSegment(hookmendSourceId), null);
         if (resp.statusCode() == 200 || resp.statusCode() == 204 || resp.statusCode() == 404) {
             return;
         }
@@ -168,7 +169,7 @@ public class HookmendClient {
         String signature = "sha256=" + signIngest(timestampMs, deliveryIdStr, rawBytes);
 
         HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(baseUrl + "/ingest/" + URLEncoder.encode(slug, StandardCharsets.UTF_8)))
+                .uri(URI.create(baseUrl + "/ingest/" + encodePathSegment(slug)))
                 .timeout(readTimeout)
                 .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
                 .header(HttpHeaders.ACCEPT, MediaType.APPLICATION_JSON_VALUE)
@@ -272,6 +273,10 @@ public class HookmendClient {
             Thread.currentThread().interrupt();
             throw unavailable();
         }
+    }
+
+    static String encodePathSegment(String segment) {
+        return URLEncoder.encode(segment, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     private static ApiException unavailable() {

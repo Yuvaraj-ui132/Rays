@@ -20,15 +20,39 @@ curl -sS -X POST http://127.0.0.1:8080/v1/webhook-endpoints \
 - **Backing source:** `services/payments` creates or updates a `hookmend` source with slug `m-<merchantId>` (`38` chars, fitting hookmend's 41-char limit), adapter `generic-hmac`, and shared env var name `RAYSPAY_INGEST_SECRET`, then provisions draft-07 JSON Schemas for all five event types via `POST /api/schemas` (`409 SCHEMA_EXISTS` treated as success).
 - **Manage:** `GET /v1/webhook-endpoints` lists caller endpoints; `DELETE /v1/webhook-endpoints/{id}` soft-deactivates the endpoint and its hookmend source.
 
-## 2. Event Types & Example Payloads
+## 2. Event Types & Payload Contract
 
-Delivery is **at-least-once** and events **may arrive out of order** (especially during retries). Deduplicate by `eventId` (and the `x-hookmend-event-id` header). Every payload includes `event`, `eventId`, `paymentId`, `occurredAt`, and payment metadata (never secrets or keys).
+Delivery is **at-least-once** and events **may arrive out of order** (especially during retries). Deduplicate by `eventId` (and the `x-hookmend-event-id` header). Every payload is a JSON object carrying a string `event` field (never secrets or keys).
 
 - `payment.created`
 - `payment.authorized`
 - `payment.failed`
 - `payment.captured`
 - `payment.refunded`
+
+**Core fields (required on all five events):**
+
+| Field | JSON Type | Notes |
+| --- | --- | --- |
+| `event` | `string` | One of the five event types above |
+| `eventId` | `string` | Outbox event UUID |
+| `paymentId` | `string` | Payment UUID |
+| `merchantId` | `string` | Merchant UUID |
+| `amountPaise` | `integer` | Base payment amount in integer paise |
+| `feePaise` | `integer` | Platform fee (2% half-up) in integer paise |
+| `totalPaise` | `integer` | Total customer charge in integer paise |
+| `netToMerchantPaise` | `integer` | Net merchant credit in integer paise |
+| `feePayer` | `string` | `"merchant"` or `"customer"` |
+| `currency` | `string` | `"INR"` |
+| `status` | `string` | Payment status matching the event |
+| `occurredAt` | `string` | ISO-8601 UTC timestamp |
+| `createdAt` | `string` | ISO-8601 UTC timestamp |
+
+**Event-specific optional fields:**
+- `payment.authorized`, `payment.failed`: `processorEventId` (`string`)
+- `payment.failed`: `reason` (`string`, included when non-blank)
+- `payment.captured`: `ledgerCaptureJournalId` (`string`), `netPaise` (`integer`, **deprecated optional** legacy alias for `netToMerchantPaise`)
+- `payment.refunded`: `ledgerCaptureJournalId` (`string`), `ledgerRefundJournalId` (`string`)
 
 Example `payment.captured` payload (placeholders only):
 
@@ -41,6 +65,9 @@ Example `payment.captured` payload (placeholders only):
   "amountPaise": 10000,
   "feePaise": 200,
   "netPaise": 9800,
+  "totalPaise": 10000,
+  "netToMerchantPaise": 9800,
+  "feePayer": "merchant",
   "currency": "INR",
   "status": "captured",
   "ledgerCaptureJournalId": "a7d1a9f0-2e11-4f3b-8e2a-5b0c7c7e2e5a",
