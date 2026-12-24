@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHmac, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
 import { resolve } from "node:path";
 
 function loadEnv(filePath) {
@@ -130,6 +131,8 @@ function startProxy() {
         headers["content-length"] = String(bodyBuf.length);
       }
 
+const PROXY_TIMEOUT_MS = Number(process.env.HOOKMEND_PROXY_TIMEOUT_MS || 10_000);
+
       const hookmendParsed = new URL(HOOKMEND_URL);
       const proxyReq = http.request(
         {
@@ -137,7 +140,8 @@ function startProxy() {
           port: hookmendParsed.port || 80,
           path: urlPath,
           method: req.method,
-          headers
+          headers,
+          timeout: PROXY_TIMEOUT_MS
         },
         (proxyRes) => {
           const respChunks = [];
@@ -153,6 +157,9 @@ function startProxy() {
           });
         }
       );
+      proxyReq.on("timeout", () => {
+        proxyReq.destroy(new Error("PROXY_TIMEOUT"));
+      });
       proxyReq.on("error", (err) => {
         console.error("PROXY_ERROR:", req.method, urlPath, err?.code || err?.message);
         res.writeHead(502, { "content-type": "application/json" });
@@ -352,6 +359,45 @@ async function main() {
     }
     console.log("PASS: all 5 event types (6 events) delivered exactly once via Hookmend v2.0.0");
 
+    // 2b. Explicitly validate all 5 real serialized outbox payloads against provisioned draft-07 schemas using Ajv
+    const reqFromHookmend = createRequire(resolve("hookmend/package.json"));
+    const Ajv = reqFromHookmend("ajv");
+    const ajv = new Ajv({ allErrors: true, strict: false });
+    const rawSchemasOut = execFileSync(
+      "docker",
+      [
+        "compose", "-f", "hookmend/infra/docker-compose.yml", "exec", "-T", "mongo",
+        "mongosh", "--quiet", "mongodb://127.0.0.1:27017/hookmend", "--eval",
+        `const s = db.sources.findOne({slug:'${slug}'}); print(JSON.stringify(db.schemas.find({sourceId:s._id, active:true}).toArray()));`
+      ],
+      { encoding: "utf8" }
+    ).trim();
+    const provisionedSchemas = JSON.parse(rawSchemasOut);
+    assert.equal(provisionedSchemas.length, 5, `expected 5 active schemas in Hookmend got ${provisionedSchemas.length}`);
+    const validators = new Map();
+    for (const doc of provisionedSchemas) {
+      assert.equal(doc.schema?.properties?.status?.const, doc.eventType.slice("payment.".length));
+      validators.set(doc.eventType, ajv.compile(doc.schema));
+    }
+
+    const rawOutboxLines = psqlQuery(
+      `SELECT event_type || E'\\t' || payload::text FROM outbox_events WHERE aggregate_id IN ('${p1}', '${p2}') ORDER BY created_at ASC`
+    ).split(/\r?\n/).filter(Boolean);
+    assert.equal(rawOutboxLines.length, 6, `expected 6 outbox rows for p1+p2 got ${rawOutboxLines.length}`);
+    const validatedTypes = new Set();
+    for (const line of rawOutboxLines) {
+      const tab = line.indexOf("\t");
+      const eventType = line.slice(0, tab);
+      const envelope = { event: eventType, ...JSON.parse(line.slice(tab + 1)) };
+      const validate = validators.get(eventType);
+      assert.ok(validate, `missing provisioned schema validator for ${eventType}`);
+      const ok = validate(envelope);
+      assert.equal(ok, true, `outbox payload failed schema for ${eventType}: ${JSON.stringify(validate.errors)}`);
+      validatedTypes.add(eventType);
+    }
+    assert.deepEqual([...validatedTypes].sort(), [...expectedTypes].sort());
+    console.log("PASS: all 5 real serialized outbox payloads pass Ajv validation against provisioned schemas");
+
     // 3. Direct negative cases against real Hookmend v2.0.0
     const countBefore = events.length;
     const negTs = String(Date.now());
@@ -400,8 +446,10 @@ async function main() {
     assert.equal(dupIngest.status, 200, `duplicate replay expected 200 got ${dupIngest.status}`);
     assert.equal(dupIngest.json?.deduplicated, true, "duplicate replay must return deduplicated:true");
 
-    // 3c. Tampered body -> 401
-    const tamperedBody = Buffer.from(negBody.toString("utf8").replace("1000", "9999"), "utf8");
+    // 3c. Tampered body -> 401 (robust regex on known numeric field amountPaise)
+    const tamperedStr = negBody.toString("utf8").replace(/"amountPaise":\d+/, '"amountPaise":9999');
+    const tamperedBody = Buffer.from(tamperedStr, "utf8");
+    assert.ok(!tamperedBody.equals(negBody), "tampered body must differ from baseline body");
     const badBodyRes = await httpJson(`${HOOKMEND_URL}/ingest/${slug}`, {
       method: "POST",
       headers: {
@@ -444,15 +492,77 @@ async function main() {
     });
     assert.equal(staleRes.status, 401, `stale timestamp (-301s) expected 401 got ${staleRes.status}`);
 
+    // 3f. Timestamp 301 s in the FUTURE -> 401
+    const futureTs = String(Date.now() + 301_000);
+    const futureDelId = randomUUID();
+    const futureSig = signHookmend(INGEST_SECRET, futureTs, futureDelId, negBody);
+    const futureRes = await httpJson(`${HOOKMEND_URL}/ingest/${slug}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-gateway-timestamp": futureTs,
+        "x-gateway-delivery-id": futureDelId,
+        "x-gateway-signature": futureSig
+      },
+      body: negBody
+    });
+    assert.equal(futureRes.status, 401, `future timestamp (+301s) expected 401 got ${futureRes.status}`);
+
+    // 3g. Invalid delivery id (contains a dot) -> 400 EVENT_ID_INVALID
+    const badDelId = "bad.delivery.id.1234";
+    const badDelSig = signHookmend(INGEST_SECRET, negTs, badDelId, negBody);
+    const badDelRes = await httpJson(`${HOOKMEND_URL}/ingest/${slug}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-gateway-timestamp": negTs,
+        "x-gateway-delivery-id": badDelId,
+        "x-gateway-signature": badDelSig
+      },
+      body: negBody
+    });
+    assert.equal(badDelRes.status, 400, `invalid delivery id expected 400 got ${badDelRes.status}`);
+    const badDelCode = badDelRes.json?.code || badDelRes.json?.error;
+    assert.equal(badDelCode, "EVENT_ID_INVALID", `expected EVENT_ID_INVALID got ${JSON.stringify(badDelRes.json)}`);
+
     const afterNegEvents = await fetchHookmendEvents(slug);
     assert.equal(
       afterNegEvents.length,
       countBefore + 1,
       `expected only baseline event added (${countBefore + 1}), got ${afterNegEvents.length}`
     );
-    console.log("PASS: negative ingest checks (dedup 200, tampered 401, changed deliveryId 401, stale -301s 401)");
+    console.log("PASS: negative ingest checks (dedup 200, tampered 401, changed deliveryId 401, -301s/+301s 401, dotted deliveryId 400 EVENT_ID_INVALID)");
 
-    // 4. OutboxRelay error handling: 401 -> DEAD_LETTER immediately; 503 -> retried then PUBLISHED
+    // 4a. Real Hookmend 401 path (source uses WRONG_INGEST_SECRET_CI so REAL Hookmend rejects Rays' signature)
+    const real401Slug = "m-ci-real-401";
+    const realSrcRes = await httpJson(`${HOOKMEND_URL}/api/sources`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${HOOKMEND_ADMIN_TOKEN}` },
+      body: JSON.stringify({
+        slug: real401Slug,
+        name: "CI Real 401 Source",
+        adapter: "generic-hmac",
+        secretEnvVar: "WRONG_INGEST_SECRET_CI",
+        downstreamUrl: `${RECEIVER_URL}/receive`
+      })
+    });
+    assert.equal(realSrcRes.status, 201, `create real 401 source expected 201 got ${realSrcRes.status}`);
+    const mReal401 = await createMerchant(`HM REAL 401 ${randomUUID()}`);
+    psqlQuery(
+      `INSERT INTO webhook_endpoints (id, merchant_id, url, hookmend_source_id, hookmend_slug, active) VALUES ('${randomUUID()}', '${mReal401.merchantId}', 'http://127.0.0.1:4001/receive', '${realSrcRes.json._id}', '${real401Slug}', TRUE)`
+    );
+    const pReal401 = await createPayment(mReal401.apiKey, 1_000);
+    const rowReal401 = await waitForOutboxRow(
+      pReal401,
+      (r) => r.status === "DEAD_LETTER",
+      "DEAD_LETTER on real Hookmend 401"
+    );
+    assert.equal(rowReal401.retryCount, 1, `expected retry_count=1 on real 401 got ${rowReal401.retryCount}`);
+    assert.equal(rowReal401.lastError, "http_401", `expected last_error=http_401 got ${rowReal401.lastError}`);
+    assert.equal((await fetchHookmendEvents(real401Slug)).length, 0, "real 401 must store zero Hookmend events");
+    console.log("PASS: real Hookmend 401 -> outbox DEAD_LETTER immediately (retry_count=1, 0 events stored)");
+
+    // 4b. Stubbed OutboxRelay error handling: 401 -> DEAD_LETTER immediately; 503 -> retried then PUBLISHED
     const m401 = await createMerchant(`HM 401 ${randomUUID()}`);
     psqlQuery(
       `INSERT INTO webhook_endpoints (id, merchant_id, url, hookmend_source_id, hookmend_slug, active) VALUES ('${randomUUID()}', '${m401.merchantId}', 'http://127.0.0.1:4001/receive', 'stub-401', 'm-ci-force-401', TRUE)`
@@ -465,7 +575,8 @@ async function main() {
     );
     assert.equal(row401.retryCount, 1, `expected retry_count=1 on 401 got ${row401.retryCount}`);
     assert.equal(row401.lastError, "http_401", `expected last_error=http_401 got ${row401.lastError}`);
-    console.log("PASS: outbox 401 -> DEAD_LETTER immediately (retry_count=1)");
+    assert.equal(proxy.getCounts().force401Count, 1, `expected force401Count===1 got ${proxy.getCounts().force401Count}`);
+    console.log("PASS: stubbed outbox 401 -> DEAD_LETTER immediately (retry_count=1, force401Count=1)");
 
     const m503 = await createMerchant(`HM 503 ${randomUUID()}`);
     psqlQuery(
