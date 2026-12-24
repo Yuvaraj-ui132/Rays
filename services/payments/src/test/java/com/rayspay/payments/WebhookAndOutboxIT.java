@@ -528,34 +528,51 @@ class WebhookAndOutboxIT {
         MerchantCreds m1 = bootstrapMerchant();
         MerchantCreds m2 = bootstrapMerchant();
 
-        // Register m1 -> all 5 schemas created on Hookmend
+        // Register m1 -> all 5 schemas created on Hookmend, schemaStatus='provisioned'
         mockMvc.perform(post("/v1/webhook-endpoints")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + m1.apiKey())
                         .header(PaymentController.IDEMPOTENCY_KEY_HEADER, "sch-1-" + UUID.randomUUID())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"url\":\"https://example.com/m1\"}"))
-                .andExpect(status().isCreated());
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.schemaStatus").value("provisioned"))
+                .andExpect(jsonPath("$.schemaLastError").value(org.hamcrest.Matchers.nullValue()));
         String src1 = jdbcTemplate.queryForObject(
                 "SELECT hookmend_source_id FROM webhook_endpoints WHERE merchant_id = ? AND active = TRUE",
                 String.class, m1.id());
         assertThat(SCHEMAS_BY_SOURCE_AND_TYPE).hasSize(5);
         assertThat(SCHEMAS_BY_SOURCE_AND_TYPE.stream().filter(k -> k.startsWith(src1 + ":")).count()).isEqualTo(5L);
 
-        // Register m2 while /api/schemas returns 500 -> source row MUST still be saved
+        // Re-register m1 with new key -> 409 SCHEMA_EXISTS treated as success
+        mockMvc.perform(post("/v1/webhook-endpoints")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m1.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, "sch-1b-" + UUID.randomUUID())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://example.com/m1-updated\"}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.schemaStatus").value("provisioned"))
+                .andExpect(jsonPath("$.schemaLastError").value(org.hamcrest.Matchers.nullValue()));
+
+        // Register m2 while /api/schemas returns 500 -> source row MUST still be saved and failure surfaced
         STUB_SCHEMA_STATUS.set(500);
         mockMvc.perform(post("/v1/webhook-endpoints")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + m2.apiKey())
                         .header(PaymentController.IDEMPOTENCY_KEY_HEADER, "sch-2-" + UUID.randomUUID())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"url\":\"https://example.com/m2\"}"))
-                .andExpect(status().isCreated());
-        String src2 = jdbcTemplate.queryForObject(
-                "SELECT hookmend_source_id FROM webhook_endpoints WHERE merchant_id = ? AND active = TRUE",
-                String.class, m2.id());
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.schemaStatus").value("failed"))
+                .andExpect(jsonPath("$.schemaLastError").isString());
+        Map<String, Object> m2Row = jdbcTemplate.queryForMap(
+                "SELECT hookmend_source_id, schema_status, schema_last_error FROM webhook_endpoints WHERE merchant_id = ? AND active = TRUE",
+                m2.id());
+        String src2 = (String) m2Row.get("hookmend_source_id");
         assertThat(src2).isNotBlank();
+        assertThat(m2Row.get("schema_status")).isEqualTo("failed");
+        assertThat((String) m2Row.get("schema_last_error")).contains("payment.created");
         assertThat(SCHEMAS_BY_SOURCE_AND_TYPE.stream().filter(k -> k.startsWith(src2 + ":")).count()).isZero();
 
-        // Backfill once Hookmend recovers -> m1 schemas count as alreadyExists, m2 schemas created
+        // Backfill once Hookmend recovers -> m1 schemas count as alreadyExists, m2 schemas created & status updated
         STUB_SCHEMA_STATUS.set(0);
         MvcResult backfillRes = mockMvc.perform(post("/v1/admin/webhooks/backfill-schemas")
                         .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, TEST_ADMIN_TOKEN))
@@ -568,6 +585,11 @@ class WebhookAndOutboxIT {
         assertThat(bf.get("failed").asInt()).isZero();
         assertThat(SCHEMAS_BY_SOURCE_AND_TYPE.stream().filter(k -> k.startsWith(src1 + ":")).count()).isEqualTo(5L);
         assertThat(SCHEMAS_BY_SOURCE_AND_TYPE.stream().filter(k -> k.startsWith(src2 + ":")).count()).isEqualTo(5L);
+        Map<String, Object> m2After = jdbcTemplate.queryForMap(
+                "SELECT schema_status, schema_last_error FROM webhook_endpoints WHERE merchant_id = ? AND active = TRUE",
+                m2.id());
+        assertThat(m2After.get("schema_status")).isEqualTo("provisioned");
+        assertThat(m2After.get("schema_last_error")).isNull();
 
         assertThat(output.getAll())
                 .doesNotContain(TEST_HM_ADMIN)
