@@ -201,4 +201,110 @@ class HookmendClientTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void provisionSchemaTreatsNonSchemaExists409AsFailure() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/schemas", ex -> {
+            byte[] bytes = "{\"error\":\"OTHER_CONFLICT\"}".getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(409, bytes.length);
+            ex.getResponseBody().write(bytes);
+            ex.close();
+        });
+        server.start();
+        try {
+            HookmendClient client = new HookmendClient(
+                    "http://127.0.0.1:" + server.getAddress().getPort(),
+                    "synthetic-admin-token-0123456789",
+                    VECTOR_SECRET,
+                    "RAYSPAY_INGEST_SECRET",
+                    2000,
+                    2000,
+                    new ObjectMapper(),
+                    Clock.systemUTC()
+            );
+            HookmendClient.SchemaProvisionResult res = client.provisionSchema(
+                    "src-123", "payment.created", PaymentEventSchemas.buildSchema("payment.created"));
+            assertThat(res).isEqualTo(HookmendClient.SchemaProvisionResult.FAILED);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void ingestEventHandles4014295xxTimeoutAndEncodesSlugPath() throws Exception {
+        AtomicInteger statusToReturn = new AtomicInteger(401);
+        AtomicInteger sleepMs = new AtomicInteger(0);
+        List<String> capturedUris = new ArrayList<>();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/ingest/", ex -> {
+            capturedUris.add(ex.getRequestURI().toString());
+            int delay = sleepMs.get();
+            if (delay > 0) {
+                try {
+                    Thread.sleep(delay);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            byte[] bytes = "{\"ok\":false}".getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            try {
+                ex.sendResponseHeaders(statusToReturn.get(), bytes.length);
+                ex.getResponseBody().write(bytes);
+            } catch (Exception ignored) {
+                // Client may have timed out and closed socket
+            } finally {
+                ex.close();
+            }
+        });
+        server.start();
+        try {
+            HookmendClient client = new HookmendClient(
+                    "http://127.0.0.1:" + server.getAddress().getPort(),
+                    "synthetic-admin-token-0123456789",
+                    VECTOR_SECRET,
+                    "RAYSPAY_INGEST_SECRET",
+                    500,
+                    200,
+                    new ObjectMapper(),
+                    Clock.systemUTC()
+            );
+            UUID delId = UUID.fromString(VECTOR_DELIVERY_ID);
+
+            statusToReturn.set(401);
+            HookmendClient.IngestOutcome r401 = client.ingestEvent("slug/a?b#c%d", delId, VECTOR_BODY);
+            assertThat(r401.success()).isFalse();
+            assertThat(r401.retryable()).isFalse();
+            assertThat(r401.status()).isEqualTo(401);
+            assertThat(r401.errorCode()).isEqualTo("http_401");
+            assertThat(capturedUris.getFirst()).isEqualTo("/ingest/slug%2Fa%3Fb%23c%25d");
+
+            statusToReturn.set(429);
+            HookmendClient.IngestOutcome r429 = client.ingestEvent("m-test", delId, VECTOR_BODY);
+            assertThat(r429.success()).isFalse();
+            assertThat(r429.retryable()).isTrue();
+            assertThat(r429.status()).isEqualTo(429);
+            assertThat(r429.errorCode()).isEqualTo("http_429");
+
+            statusToReturn.set(503);
+            HookmendClient.IngestOutcome r503 = client.ingestEvent("m-test", delId, VECTOR_BODY);
+            assertThat(r503.success()).isFalse();
+            assertThat(r503.retryable()).isTrue();
+            assertThat(r503.status()).isEqualTo(503);
+            assertThat(r503.errorCode()).isEqualTo("http_503");
+
+            sleepMs.set(600);
+            statusToReturn.set(200);
+            HookmendClient.IngestOutcome rTimeout = client.ingestEvent("m-test", delId, VECTOR_BODY);
+            assertThat(rTimeout.success()).isFalse();
+            assertThat(rTimeout.retryable()).isTrue();
+            assertThat(rTimeout.status()).isZero();
+            assertThat(rTimeout.errorCode()).isEqualTo("timeout");
+        } finally {
+            server.stop(0);
+        }
+    }
 }

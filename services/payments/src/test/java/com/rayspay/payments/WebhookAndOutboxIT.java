@@ -81,6 +81,7 @@ class WebhookAndOutboxIT {
     private static final AtomicInteger ADMIN_CALL_COUNT = new AtomicInteger(0);
     private static final AtomicInteger STUB_ADMIN_STATUS = new AtomicInteger(0);
     private static final AtomicInteger STUB_SCHEMA_STATUS = new AtomicInteger(0);
+    private static volatile String STUB_SCHEMA_FAIL_EVENT_TYPE = null;
     private static final AtomicInteger STUB_INGEST_STATUS = new AtomicInteger(200);
     private static final ObjectMapper STUB_MAPPER = new ObjectMapper();
 
@@ -119,6 +120,7 @@ class WebhookAndOutboxIT {
         ADMIN_CALL_COUNT.set(0);
         STUB_ADMIN_STATUS.set(0);
         STUB_SCHEMA_STATUS.set(0);
+        STUB_SCHEMA_FAIL_EVENT_TYPE = null;
         STUB_INGEST_STATUS.set(200);
     }
 
@@ -197,6 +199,11 @@ class WebhookAndOutboxIT {
             JsonNode body = STUB_MAPPER.readTree(raw);
             String sourceId = body.get("sourceId").asString();
             String eventType = body.get("eventType").asString();
+            String failType = STUB_SCHEMA_FAIL_EVENT_TYPE;
+            if (failType != null && failType.equals(eventType)) {
+                sendJson(ex, 500, Map.of("error", "PARTIAL_SCHEMA_ERR"));
+                return;
+            }
             String key = sourceId + ":" + eventType;
             if (!SCHEMAS_BY_SOURCE_AND_TYPE.add(key)) {
                 sendJson(ex, 409, Map.of("error", "SCHEMA_EXISTS"));
@@ -595,5 +602,46 @@ class WebhookAndOutboxIT {
                 .doesNotContain(TEST_HM_ADMIN)
                 .doesNotContain(TEST_HM_INGEST)
                 .doesNotContain(TEST_ADMIN_TOKEN);
+    }
+
+    @Test
+    void backfillEndpointRequiresAdminTokenAuditsAttemptsAndReportsPartialFailures() throws Exception {
+        Integer authFailsBefore = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM admin_audit_log WHERE action = 'admin.auth_failed'", Integer.class);
+
+        // Unauthorized without admin token -> 401 and audit entry written
+        mockMvc.perform(post("/v1/admin/webhooks/backfill-schemas"))
+                .andExpect(status().isUnauthorized());
+
+        Integer authFailsAfter = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM admin_audit_log WHERE action = 'admin.auth_failed'", Integer.class);
+        assertThat(authFailsAfter).isEqualTo((authFailsBefore == null ? 0 : authFailsBefore) + 1);
+
+        // Create a merchant whose endpoint fails only on payment.captured
+        MerchantCreds m = bootstrapMerchant();
+        STUB_SCHEMA_FAIL_EVENT_TYPE = "payment.captured";
+        mockMvc.perform(post("/v1/webhook-endpoints")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, "part-1-" + UUID.randomUUID())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://example.com/partial\"}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.schemaStatus").value("failed"));
+
+        MvcResult backfillRes = mockMvc.perform(post("/v1/admin/webhooks/backfill-schemas")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, TEST_ADMIN_TOKEN))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode bf = objectMapper.readTree(backfillRes.getResponse().getContentAsString());
+        assertThat(bf.get("failed").asInt()).isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT schema_last_error FROM webhook_endpoints WHERE merchant_id = ? AND active = TRUE",
+                String.class, m.id())).contains("payment.captured");
+
+        Integer auditCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM admin_audit_log WHERE action = 'webhook.schemas_backfilled' AND (details->>'failed')::int = 1",
+                Integer.class);
+        assertThat(auditCount).isGreaterThanOrEqualTo(1);
+        STUB_SCHEMA_FAIL_EVENT_TYPE = null;
     }
 }
