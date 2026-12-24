@@ -57,10 +57,15 @@ public final class PaymentEventSchemas {
         props.put("netToMerchantPaise", Map.of("type", "integer"));
         props.put("feePayer", Map.of("type", "string", "enum", List.of("merchant", "customer")));
         props.put("currency", Map.of("type", "string", "const", "INR"));
-        props.put("status", Map.of(
-                "type", "string",
-                "enum", List.of("created", "authorized", "failed", "captured", "refunded")
-        ));
+        String expectedStatus = switch (eventType) {
+            case "payment.created" -> "created";
+            case "payment.authorized" -> "authorized";
+            case "payment.failed" -> "failed";
+            case "payment.captured" -> "captured";
+            case "payment.refunded" -> "refunded";
+            default -> throw new IllegalArgumentException("Unsupported payment event type: " + eventType);
+        };
+        props.put("status", Map.of("type", "string", "const", expectedStatus));
         props.put("occurredAt", Map.of("type", "string"));
         props.put("createdAt", Map.of("type", "string"));
 

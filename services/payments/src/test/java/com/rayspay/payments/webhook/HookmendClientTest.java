@@ -137,6 +137,8 @@ class HookmendClientTest {
             @SuppressWarnings("unchecked")
             Map<String, Object> props = (Map<String, Object>) schema.get("properties");
             assertThat(props.keySet()).containsAll(PaymentEventSchemas.CORE_REQUIRED_FIELDS);
+            String expectedStatus = eventType.substring("payment.".length());
+            assertThat(props.get("status")).isEqualTo(Map.of("type", "string", "const", expectedStatus));
         }
         @SuppressWarnings("unchecked")
         Map<String, Object> capturedProps =

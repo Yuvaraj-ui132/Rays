@@ -35,9 +35,9 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * REST client for hookmend {@code v1.0.0} admin API and {@code generic-hmac} ingest endpoint.
+ * REST client for Hookmend {@code v2.0.0} admin API and {@code generic-hmac} ingest endpoint.
  * Signs ingest payloads with {@code HMAC-SHA256(secret, "<timestampMs>.<deliveryId>.<rawBody>")}
- * where timestamp is Unix epoch milliseconds (per hookmend docs/INTEGRATION.md).
+ * where timestamp is Unix epoch milliseconds and delivery ID matches {@code ^[A-Za-z0-9_-]{8,128}$}.
  * Never logs admin tokens, ingest secrets, signatures, or response bodies.
  */
 @Component
@@ -114,7 +114,7 @@ public class HookmendClient {
     }
 
     /**
-     * Slug format approved to satisfy hookmend v1.0.0 SLUG_RE (/^[a-z0-9][a-z0-9-]{1,40}$/, max 41 chars).
+     * Slug format approved to satisfy Hookmend SLUG_RE (/^[a-z0-9][a-z0-9-]{1,40}$/, max 41 chars).
      * {@code "m-" + UUID} is 38 characters.
      */
     public static String sourceSlugForMerchant(UUID merchantId) {
