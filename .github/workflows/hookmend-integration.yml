@@ -76,6 +76,17 @@ jobs:
           echo "RAYSPAY_INGEST_SECRET=${HM_INGEST_SECRET}" >> "$GITHUB_ENV"
           echo "OUTGOING_SIGNING_SECRET=${HM_OUTGOING_SECRET}" >> "$GITHUB_ENV"
 
+          # Mask every generated secret/token/password written by gen-dev-secrets.sh
+          while IFS='=' read -r k v; do
+            case "$k" in
+              *SECRET*|*TOKEN*|*PASSWORD*)
+                if [ -n "$v" ]; then
+                  echo "::add-mask::${v}"
+                fi
+                ;;
+            esac
+          done < .env
+
       - name: Start Hookmend infra (Mongo rs0 + Redis)
         run: docker compose -f hookmend/infra/docker-compose.yml up -d --wait
 
@@ -153,9 +164,18 @@ jobs:
         run: |
           mkdir -p ci-logs
           if [ -f .env ]; then
-            docker compose --env-file .env -f infra/docker-compose.yml logs --no-color > ci-logs/rays-stack.log 2>&1 || true
+            docker compose --env-file .env -f infra/docker-compose.yml logs --no-color > ci-logs/rays-stack.log 2>&1
           fi
-          docker compose -f hookmend/infra/docker-compose.yml logs --no-color > ci-logs/hookmend-infra.log 2>&1 || true
+          docker compose -f hookmend/infra/docker-compose.yml logs --no-color > ci-logs/hookmend-infra.log 2>&1
+
+          redact_literal() {
+            local file="$1"
+            local val="$2"
+            local esc
+            esc="$(printf '%s' "$val" | sed -e 's/[]\\&|.*[^$]/\\&/g')"
+            sed -i "s|${esc}|[REDACTED]|g" "$file"
+          }
+
           for f in ci-logs/*.log; do
             [ -f "$f" ] || continue
             if [ -f .env ]; then
@@ -163,7 +183,7 @@ jobs:
                 case "$k" in
                   *SECRET*|*TOKEN*|*PASSWORD*)
                     if [ -n "$v" ]; then
-                      sed -i "s|${v}|[REDACTED]|g" "$f" || true
+                      redact_literal "$f" "$v"
                     fi
                     ;;
                 esac
@@ -171,13 +191,45 @@ jobs:
             fi
             for v in "$ADMIN_API_TOKEN" "$RAYSPAY_INGEST_SECRET" "$OUTGOING_SIGNING_SECRET"; do
               if [ -n "$v" ]; then
-                sed -i "s|${v}|[REDACTED]|g" "$f" || true
+                redact_literal "$f" "$v"
               fi
             done
           done
 
-      - name: Upload redacted logs
+      - name: Verify no secret values remain in logs
+        id: verify_logs
         if: always()
+        run: |
+          found=0
+          for f in ci-logs/*.log; do
+            [ -f "$f" ] || continue
+            if [ -f .env ]; then
+              while IFS='=' read -r k v; do
+                case "$k" in
+                  *SECRET*|*TOKEN*|*PASSWORD*)
+                    if [ -n "$v" ] && grep -Fq -- "$v" "$f"; then
+                      echo "::error::Unredacted secret detected for key ${k} in ${f}"
+                      found=1
+                    fi
+                    ;;
+                esac
+              done < .env
+            fi
+            for name in ADMIN_API_TOKEN RAYSPAY_INGEST_SECRET OUTGOING_SIGNING_SECRET; do
+              v="${!name}"
+              if [ -n "$v" ] && grep -Fq -- "$v" "$f"; then
+                echo "::error::Unredacted secret detected for env ${name} in ${f}"
+                found=1
+              fi
+            done
+          done
+          if [ "$found" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Verified zero unredacted secrets in ci-logs/*.log."
+
+      - name: Upload redacted logs
+        if: always() && steps.verify_logs.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hookmend-integration-logs
