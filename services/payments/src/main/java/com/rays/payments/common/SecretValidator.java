@@ -25,11 +25,11 @@ public final class SecretValidator {
         String lower = trimmed.toLowerCase(Locale.ROOT);
         if ("change-me".equals(lower)) {
             throw new IllegalStateException(
-                    "Fail-closed security error: " + envName + " must not be 'change-me'");
+                    "Fail-closed security error: " + envName + " must not use a known default value");
         }
         if (lower.startsWith("replace_with_")) {
             throw new IllegalStateException(
-                    "Fail-closed security error: " + envName + " must not use a 'replace_with_' placeholder");
+                    "Fail-closed security error: " + envName + " must not use a placeholder prefix");
         }
         if (lower.contains("example") || lower.contains("placeholder")) {
             throw new IllegalStateException(
