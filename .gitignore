@@ -31,6 +31,9 @@ replay_pid*
 
 # Logs & temporary files
 logs/
+ci-logs/
+scratch/
+.local-notes/
 *.log
 tmp/
 temp/
