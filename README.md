@@ -191,7 +191,8 @@ Additional CI checks: `Ledger Contract Smoke Test`, `Gateway End-to-End Flow`, `
 ### Known Limitations
 
 - **Fake money only:** No real cards, banks, UPI, or payouts. A best-effort Luhn check rejects card-like strings.
-- **No webhook delivery in this stack:** `hookmend` and the demo merchant receiver are not included here; `outbox_events` holds rows as `PENDING` until an external Hookmend is configured.
+- **No webhook delivery in this stack:** `hookmend` and the demo merchant receiver are not included here; `outbox_events` holds rows as `PENDING` until an external Hookmend is configured. In CI, `hookmend-integration.yml` tests against pinned Hookmend `v2.1.1`.
+- **Schema evolution & shared ingest secret:** Draft-07 event schemas provisioned on Hookmend set `additionalProperties: true` so additive fields are tolerated while removals or type changes are quarantined. All merchant sources share one ingest secret (`RAYSPAY_INGEST_SECRET`) as a documented design trade-off; rotate it with zero downtime via Hookmend `v2.1.0+` overlap rotation (see [docs/WEBHOOKS.md](./docs/WEBHOOKS.md)).
 - **Hookmend startup secrets still checked:** `HookmendClient` validates `HOOKMEND_ADMIN_TOKEN` (>= 24 chars) and `RAYSPAY_INGEST_SECRET` (>= 32 bytes) when `payments` starts, even with `OUTBOX_RELAY_ENABLED=false`. The secret-generation scripts populate them automatically.
 - **DB locks held during HTTP calls:** LedgerGuard capture/refund calls (and `OutboxRelay` when enabled) hold database locks and pooled connections during outbound HTTP calls (default pool size `16`).
 - **Sandbox reversal approver:** Automatic approval by `rayspay-sandbox-approver` satisfies LedgerGuard's distinct-identity rule for test mode only; it is not real four-eyes control.

@@ -1,4 +1,4 @@
-name: Hookmend v2.0.0 Integration
+name: Hookmend v2.1.1 Integration
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   hookmend-integration:
-    name: Hookmend v2.0.0 Integration
+    name: Hookmend v2.1.1 Integration
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -19,22 +19,22 @@ jobs:
       - name: Checkout Rays
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Checkout Hookmend v2.0.0
+      - name: Checkout Hookmend v2.1.1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Yuvaraj-ui132/hookmend
-          ref: 6d20ea539ae7480e0fb11b502e0bf6db27fc140d # v2.0.0
+          ref: a2dc64e9be032fdb1e5d35847e9807607320454e # v2.1.1
           path: hookmend
 
       - name: Verify Hookmend checkout commit SHA
         run: |
-          EXPECTED_SHA="6d20ea539ae7480e0fb11b502e0bf6db27fc140d"
+          EXPECTED_SHA="a2dc64e9be032fdb1e5d35847e9807607320454e"
           ACTUAL_SHA="$(git -C hookmend rev-parse HEAD)"
           if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
             echo "::error::Hookmend checkout SHA mismatch: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}"
             exit 1
           fi
-          echo "Verified Hookmend checkout at ${ACTUAL_SHA} (v2.0.0)."
+          echo "Verified Hookmend checkout at ${ACTUAL_SHA} (v2.1.1)."
 
       - name: Setup Node.js 20
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -160,7 +160,7 @@ jobs:
           EOF
           docker compose --env-file .env -f infra/docker-compose.yml -f docker-compose.hookmend-ci.yml up -d --wait
 
-      - name: Run Hookmend v2.0.0 end-to-end integration script
+      - name: Run Hookmend v2.1.1 end-to-end integration script
         run: node scripts/e2e-hookmend.mjs
 
       - name: Collect and redact logs
