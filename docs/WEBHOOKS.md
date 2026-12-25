@@ -163,6 +163,16 @@ boolean verify(String secret, String tsMs, String eventId, byte[] rawBody, Strin
 ## 6. Sandbox Limits
 
 > **WARNING — LOCAL DEMO ONLY.**
-> - **One shared outgoing signing secret:** Global `OUTGOING_SIGNING_SECRET` is used by default (per-merchant outgoing secrets are supported optionally via `OUTGOING_SECRETS_KEY` in Hookmend `v2.0.0`, not yet wired in Rays).
-> - **One shared ingest secret env var:** All merchant sources share `RAYSPAY_INGEST_SECRET` (known limitation; per-merchant ingest secrets are on the roadmap).
+> - **One shared outgoing signing secret:** Global `OUTGOING_SIGNING_SECRET` is used by default (per-merchant outgoing secrets are supported optionally via `OUTGOING_SECRETS_KEY` in Hookmend `v2.0.0+`, not yet wired in Rays).
+> - **One shared ingest secret env var:** All merchant sources share `RAYSPAY_INGEST_SECRET` (documented design trade-off; rotate with Hookmend `v2.1.0+` overlap rotation below; per-merchant ingest secrets remain on the roadmap).
 > - **`ALLOW_PRIVATE_DOWNSTREAM=true` and `PAYMENTS_ALLOW_INSECURE_WEBHOOKS=true`** are enabled **only** in local/CI isolated demo stacks so hookmend can deliver to `http://merchant-receiver:4001` or the simulator receiver. **Never enable either setting on a public deployment.**
+
+## 7. Ingest Secret Rotation (Zero-Downtime, Hookmend `v2.1.0+`)
+
+Hookmend `v2.1.0+` supports overlapping ingest secret rotation (`>= 32` bytes, distinct current and previous values, `validForHours` integer `1`–`168`):
+
+1. **Add the new secret in Hookmend and restart:** keep the old value under a temporary env var (e.g., `RAYSPAY_INGEST_SECRET_PREV`), place the new secret in `RAYSPAY_INGEST_SECRET` (both `>= 32` bytes and distinct), and restart Hookmend API.
+2. **Start overlap rotation:** call `POST /api/sources/:id/rotation` (Bearer admin token) with `{ "previousSecretEnvVar": "RAYSPAY_INGEST_SECRET_PREV", "validForHours": 24 }` so Hookmend accepts either secret during the overlap window.
+3. **Switch Rays' signing secret and restart:** update `HOOKMEND_INGEST_SECRET` / `RAYSPAY_INGEST_SECRET` in `services/payments` to the new secret and restart `payments`.
+4. **Watch `previousSecretLastUsedAt` go quiet:** poll `GET /api/sources` / `GET /api/sources/:id` and confirm `rotation.previousSecretLastUsedAt` stops advancing after in-flight retries finish.
+5. **End rotation and clean up:** call `POST /api/sources/:id/rotation/end` (or wait for `rotation.validUntil` to expire), remove the old env var (`RAYSPAY_INGEST_SECRET_PREV`) from Hookmend, and restart.
