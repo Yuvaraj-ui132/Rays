@@ -1,0 +1,51 @@
+# Changelog
+
+All notable changes to Rays are documented in this file.
+Versions follow [Semantic Versioning](https://semver.org/).
+
+> **TEST MODE ONLY — FAKE MONEY.** Never use Rays with real card numbers, real bank accounts, or real funds.
+
+## [0.3.1] - Unreleased
+
+### Security
+- **Shared startup secret validation** (`SecretValidator` in `services/payments`, `requireStrongSecret` in `services/checkout` and `services/simulator`): every startup secret check now rejects blank values, secrets shorter than 32 UTF-8 bytes, `change-me` (any case), `replace_with_*` prefixes (any case), and values containing `example` or `placeholder` (case-insensitive). Error messages name only the variable, never its value.
+- **Webhook URL SSRF hardening** (`WebhookUrlValidator`): when `PAYMENTS_ALLOW_INSECURE_WEBHOOKS=false`, rejects `localhost`, `*.localhost`, `*.internal`, `*.local`, userinfo, IPv4 literals in loopback/private/link-local/metadata/CGNAT/multicast/reserved ranges (including decimal, octal, hex, and shorthand forms such as `2130706433`, `0177.0.0.1`, `0x7f.1`), and IPv6 loopback/unspecified/ULA/link-local/multicast and IPv4-mapped forms. Hostnames are intentionally not DNS-resolved in Rays; DNS pinning runs in Hookmend delivery.
+- **Callback rate limiting** (`IpRateLimitFilter`): added a separate configurable per-IP rate limit ceiling for `/internal/processor-events` and `/internal/checkout/*` (`PAYMENTS_RATE_LIMIT_CALLBACK_PER_MINUTE`, default `1200`).
+- **Failed admin auth audit coalescing** (`AdminAuditLogService`): coalesces failed `X-Admin-Token` attempts in memory per client IP per rolling minute into a single `admin.auth_failed` audit row carrying `clientIp`, `count`, and `suppressed`, removing global advisory-lock contention during unauthenticated bursts while leaving the hash chain and successful-mutation audit path unchanged.
+
+### Changed
+- **Package rename & env var aliases** (`#11`, merged on `main` after `v0.3.0`): renamed Java package from `com.rayspay.payments` to `com.rays.payments`, Maven `groupId` to `com.rays`, simulator package to `@rays/simulator`, and added `RAYS_*` environment variable aliases with legacy fallbacks (`RAYSPAY_*`, `PAYMENTS_PROCESSOR_SECRET`).
+- Aligned package versions across `services/payments/pom.xml`, `services/checkout/package.json` (`+ lockfile`), and `services/simulator/package.json` (`+ lockfile`) to `0.3.1`. (`release.yml` tags container images from the git tag `github.ref_name`, so there is no tag conflict.)
+- Updated `docs/PAYMENTS-SERVICE.md`, `docs/WEBHOOKS.md`, `docs/DESIGN.md`, `docs/API.md`, `README.md`, and `.env.example` to match the current codebase (`V1`–`V7`, Spring Boot `4.2.1`, Hookmend `v2.1.1` pin `a2dc64e9be032fdb1e5d35847e9807607320454e`, `POST /v1/admin/webhooks/backfill-schemas`, `schemaStatus`/`schemaLastError`, and DB-transaction-during-HTTP limitations).
+- Ignored `.local-notes/`, `ci-logs/`, and `scratch/` in `.gitignore`.
+
+### Migration Note
+- Existing local `.env` files containing placeholder values (`replace_with_*`, `change-me`, `example`, `placeholder`) or admin tokens shorter than 32 bytes will now fail closed at startup. Regenerate `.env` with `bash scripts/gen-dev-secrets.sh` or `pwsh scripts/gen-dev-secrets.ps1`.
+
+## [0.3.0] - 2026-12-24
+
+### Added
+- **Hookmend `v2.1.1` integration & CI verification** (`#5`, `#9`): pinned Hookmend integration workflow to peeled commit SHA `a2dc64e9be032fdb1e5d35847e9807607320454e` (`v2.1.1`) with a `rev-parse` guard, masked secrets, and a pre-upload `grep -Fq` leak gate; added `docs/WEBHOOKS.md` zero-downtime secret rotation procedure.
+- **Per-merchant Draft-07 schema provisioning** (`#5`): Flyway `V7` adds `schema_status` and `schema_last_error` on `webhook_endpoints`; `WebhookEndpointService` provisions schemas outside database transactions via `TransactionTemplate`, treats `409 SCHEMA_EXISTS` as success, and exposes audited `POST /v1/admin/webhooks/backfill-schemas`.
+
+### Fixed
+- Bumped `helmet` in `services/checkout` (`#4`).
+- Removed accidentally added Rayspay brand assets from Rays (`#7`).
+
+### Docs
+- Adopted Best-README-Template structure and documented verified 10/10 CI gates (`#8`, `#10`).
+
+## [0.2.0]
+
+### Added
+- Hosted checkout page (`services/checkout`) with strict CSP, sandbox UPI QR page, and auto-capture (`#3`).
+- Multi-merchant admin API (`/v1/admin/merchants`, key rotation, disable/enable) (`#3`).
+- Configurable fee payer (`fee_payer`: `merchant` or `customer`, Flyway `V5`) (`#3`).
+- Append-only SHA-256 hash-chained admin audit log (`/v1/admin/audit`, `/v1/admin/audit/verify`, Flyway `V6`) (`#3`).
+- Release workflow OCI labels and disabled provenance attestations (`#2`).
+- Spring Boot parent upgrade (`#1`).
+
+## [0.1.0]
+
+### Added
+- Initial Rays gateway extracted from Rayspay `e0665af` (`services/payments`, `services/simulator`, LedgerGuard `v1.0.1` contract, Flyway `V1`–`V4`).
