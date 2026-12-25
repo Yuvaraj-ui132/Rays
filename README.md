@@ -8,7 +8,8 @@
 [![Simulator Service][simulator-shield]][simulator-url]
 [![Checkout Service][checkout-shield]][checkout-url]
 [![Gateway End-to-End Flow][e2e-shield]][e2e-url]
-[![Tag v0.2.0][release-shield]][release-url]
+[![Hookmend v2.1.1 Integration][hookmend-shield]][hookmend-url]
+[![Tag v0.3.0][release-shield]][release-url]
 [![MIT License][license-shield]][license-url]
 
 </div>
@@ -32,7 +33,19 @@
   </p>
 </div>
 
-> **TEST MODE ONLY — FAKE MONEY.** Never enter real card numbers or bank details. Rays is a learning and portfolio project, not a licensed payment service.
+> **TEST MODE ONLY — FAKE MONEY.** This repository is a test-mode payment simulator only and must never be used with real payment, card, or bank data.
+
+<!-- DEMO_GIF_PLACEHOLDER -->
+
+## System Boundaries & Verified Guarantees
+
+| Area | Verified Guarantee / Boundary |
+| :--- | :--- |
+| **Payment Lifecycle & Outbox** | `create -> confirm -> capture -> refund` with integer paise, DB-enforced state triggers (`V1`–`V7`), idempotency keys, and transactional `outbox_events` relay |
+| **DB Connection Safety** | Per-merchant Draft-07 schema provisioning runs outside DB transactions via `TransactionTemplate` (`V7`), handling `409 SCHEMA_EXISTS` idempotently with audited `POST /v1/admin/webhooks/backfill-schemas` |
+| **Pinned Cross-Repo CI** | `Hookmend v2.1.1 Integration` pins Hookmend `v2.1.1` peeled SHA (`a2dc64e9be032fdb1e5d35847e9807607320454e`), guards with `git rev-parse HEAD`, masks secrets, and runs a pre-upload `grep -Fq` leak gate |
+| **Negative Contract Checks** | CI proves tampered `amountPaise` → `401`, mutated delivery ID replay → `401` (`0` stored), byte-identical replay → `200` dedup, `±301s` timestamp → `401`, dotted delivery ID → `400`, real `401` → `DEAD_LETTER`, `5xx` → retry, and Ajv validation on all 5 real outbox payloads |
+| **Honest Trade-Offs** | Schemas set `additionalProperties: true` (quarantines removals/type changes, tolerates additive fields); all merchant sources share one ingest secret (`RAYSPAY_INGEST_SECRET`), rotated zero-downtime via Hookmend `v2.1.0+` ([docs/WEBHOOKS.md](./docs/WEBHOOKS.md)) |
 
 <!-- TABLE OF CONTENTS -->
 <details>
@@ -86,19 +99,14 @@
 
 ```mermaid
 flowchart LR
-  Customer["Customer browser"] -->|"GET /c/:token"| Checkout["checkout (hosted page)"]
-  Checkout -->|"HMAC /internal/checkout/*"| Payments["payments (gateway)"]
-  Client["Client / curl"] -->|"rk_test_ Bearer + Idempotency-Key"| Payments
-  Admin["Operator"] -->|"X-Admin-Token /v1/admin/*"| Payments
-  Payments --> PG[("PostgreSQL 16 (pgvector)")]
-  Payments -->|"HMAC POST /v1/authorize"| Simulator["simulator (bank)"]
-  Simulator -->|"HMAC callback"| Payments
-  Payments -->|"HS256 JWT REST"| Ledger["LedgerGuard v1.0.1"]
-  Ledger --> PG
-  Payments -.->|"optional outbox relay"| Hookmend["hookmend (in Rayspay)"]
+  Customer["Customer / Client"] -->|"HTTPS / HMAC"| Rays["Rays (Payments + Outbox)"]
+  Rays -->|"HS256 JWT REST"| Ledger["LedgerGuard v1.0.1"]
+  Rays -->|"HMAC + deliveryId"| Hookmend["Hookmend v2.1.1 (HMAC + Queue + Schema Repair)"]
+  Hookmend -->|"Signed webhook"| Receiver["Receiver"]
+  Rays <-->|"HMAC callbacks"| Sim["Simulator"]
 ```
 
-Webhook delivery needs [hookmend](https://github.com/Yuvaraj-ui132/hookmend) and is shown end to end in [Rayspay](https://github.com/Yuvaraj-ui132/RaysPay). In Rays, `infra/docker-compose.yml` runs PostgreSQL, LedgerGuard (`ghcr.io/yuvaraj-ui132/ledgerguard:v1.0.1`), `simulator`, `payments`, and `checkout` with `OUTBOX_RELAY_ENABLED=false` so events remain `PENDING` in `outbox_events`.
+Webhook delivery uses [hookmend](https://github.com/Yuvaraj-ui132/hookmend) (continuously verified in CI against `v2.1.1`) and is wired end to end in [Rayspay](https://github.com/Yuvaraj-ui132/RaysPay). In Rays, `infra/docker-compose.yml` runs PostgreSQL (`V1`–`V7`), LedgerGuard (`ghcr.io/yuvaraj-ui132/ledgerguard:v1.0.1`), `simulator`, `payments`, and `checkout` with `OUTBOX_RELAY_ENABLED=false` so events remain `PENDING` in `outbox_events`.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -167,15 +175,15 @@ docker compose --env-file .env -f infra/docker-compose.yml down -v
 | `POST /internal/checkout/*` | Checkout HMAC | Internal `lookup`, `pay`, and `status` endpoints called by `services/checkout` |
 | `POST /internal/processor-events` | Simulator HMAC | Receive signed callbacks from `simulator` |
 
-### Verified CI Tests (`155` total on `main` `5f703bd`)
+### Verified CI Tests (`163` total · `10/10` checks green on `main` `dd4b75d`)
 
 | Suite | Command | Passing in CI |
 | :--- | :--- | :---: |
-| **Payments Service** (`services/payments`) | `mvn -B verify` | **`133`** (`0` failed/skipped) |
-| **Simulator Service** (`services/simulator`) | `npm ci && npm test` | **`13`** |
-| **Checkout Service** (`services/checkout`) | `npm ci && npm test && npm run build` | **`9`** |
+| **Payments Service** (`services/payments`) | `mvn -f services/payments/pom.xml test -B` | **`141`** (`0` failed/skipped) |
+| **Simulator Service** (`services/simulator`) | `npm ci && npm test` | **`13`** (`1` file) |
+| **Checkout Service** (`services/checkout`) | `npm ci && npm test && npm run build` | **`9`** (`2` files) |
 
-Additional CI checks: `Ledger Contract Smoke Test`, `Gateway End-to-End Flow`, `Repo Hygiene`, and `CodeQL` — all green.
+All `10/10` PR/main checks pass: `Hookmend v2.1.1 Integration`, `Payments Service Tests`, `Gateway End-to-End Flow`, `Ledger Contract Smoke Test`, `Checkout Tests`, `Simulator Tests`, `Analyze (java-kotlin)`, `Analyze (javascript-typescript)`, `CodeQL`, and `Repo Hygiene`.
 
 ### Documentation
 
@@ -208,8 +216,8 @@ Additional CI checks: `Ledger Contract Smoke Test`, `Gateway End-to-End Flow`, `
 - [x] Multi-merchant admin API (`/v1/admin/merchants`, key rotation, disable/enable) (`v0.2.0`)
 - [x] Configurable fee payer (`fee_payer`: `merchant` or `customer`) (`v0.2.0`)
 - [x] Append-only SHA-256 hash-chained admin audit log (`/v1/admin/audit`) (`v0.2.0`)
-- [ ] Admin UI
-- [ ] Per-merchant webhook secrets wiring (PR #5 targets Hookmend `v2.0.0`)
+- [x] Per-merchant Draft-07 schema provisioning, out-of-TX provisioning (`V7`), and pinned Hookmend `v2.1.1` CI integration (`v0.3.0`)
+- [ ] Per-merchant ingest secret wiring (zero-downtime rotation documented for shared secret in `docs/WEBHOOKS.md`)
 - [ ] Rename Java package names (`com.rayspay.payments`) and env vars (`RAYSPAY_*`, `PAYMENTS_PROCESSOR_SECRET`) to Rays names
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
@@ -218,9 +226,9 @@ Additional CI checks: `Ledger Contract Smoke Test`, `Gateway End-to-End Flow`, `
 
 Rays is part of the [Rayspay](https://github.com/Yuvaraj-ui132/RaysPay) project, which connects:
 
-- [Rays](https://github.com/Yuvaraj-ui132/Rays) — payments gateway, bank simulator, and hosted checkout (this repo, tag `v0.2.0`)
+- [Rays](https://github.com/Yuvaraj-ui132/Rays) — payments gateway, bank simulator, and hosted checkout (this repo, tag `v0.3.0`)
 - [LedgerGuard](https://github.com/Yuvaraj-ui132/Ledgerguard) — double-entry ledger (`ghcr.io/yuvaraj-ui132/ledgerguard:v1.0.1`)
-- [hookmend](https://github.com/Yuvaraj-ui132/hookmend) — webhook delivery gateway (latest tag `v2.0.0`; Rayspay Compose currently pins `v1.0.0`)
+- [hookmend](https://github.com/Yuvaraj-ui132/hookmend) — webhook delivery gateway (CI pinned to `v2.1.1` `a2dc64e9be032fdb1e5d35847e9807607320454e`)
 - [Rayspay](https://github.com/Yuvaraj-ui132/RaysPay) — full demo stack with webhook delivery, demo merchant receiver, and dashboard
 
 This code was imported (without git history) from [Rayspay](https://github.com/Yuvaraj-ui132/RaysPay) commit `e0665affac500e81ebb51999adbff88ce8823e70`.
@@ -257,8 +265,10 @@ Project Link: [https://github.com/Yuvaraj-ui132/Rays](https://github.com/Yuvaraj
 [checkout-url]: https://github.com/Yuvaraj-ui132/Rays/actions/workflows/checkout.yml
 [e2e-shield]: https://github.com/Yuvaraj-ui132/Rays/actions/workflows/e2e.yml/badge.svg
 [e2e-url]: https://github.com/Yuvaraj-ui132/Rays/actions/workflows/e2e.yml
-[release-shield]: https://img.shields.io/badge/tag-v0.2.0-7c3aed?style=flat-square
-[release-url]: https://github.com/Yuvaraj-ui132/Rays/releases/tag/v0.2.0
+[hookmend-shield]: https://github.com/Yuvaraj-ui132/Rays/actions/workflows/hookmend-integration.yml/badge.svg
+[hookmend-url]: https://github.com/Yuvaraj-ui132/Rays/actions/workflows/hookmend-integration.yml
+[release-shield]: https://img.shields.io/badge/tag-v0.3.0-7c3aed?style=flat-square
+[release-url]: https://github.com/Yuvaraj-ui132/Rays/releases/tag/v0.3.0
 [license-shield]: https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square
 [license-url]: ./LICENSE
 [github-profile]: https://github.com/Yuvaraj-ui132
