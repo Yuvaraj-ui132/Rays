@@ -1,6 +1,8 @@
 package com.rays.payments.auth;
 
 import com.rays.payments.common.ApiError;
+import com.rays.payments.common.ClientIpResolver;
+import com.rays.payments.common.PaymentsProperties;
 import com.rays.payments.common.RequestIdFilter;
 import com.rays.payments.merchant.AdminAuditLogService;
 import jakarta.servlet.FilterChain;
@@ -17,7 +19,6 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
-import java.util.Map;
 
 /**
  * Protects {@code /internal/**} (excluding HMAC-signed processor and checkout callbacks)
@@ -32,14 +33,17 @@ public class AdminTokenFilter extends OncePerRequestFilter {
 
     private final AdminTokenValidator adminTokenValidator;
     private final AdminAuditLogService auditLogService;
+    private final PaymentsProperties properties;
     private final ObjectMapper objectMapper;
 
     public AdminTokenFilter(
             AdminTokenValidator adminTokenValidator,
             AdminAuditLogService auditLogService,
+            PaymentsProperties properties,
             ObjectMapper objectMapper) {
         this.adminTokenValidator = adminTokenValidator;
         this.auditLogService = auditLogService;
+        this.properties = properties;
         this.objectMapper = objectMapper;
     }
 
@@ -78,16 +82,9 @@ public class AdminTokenFilter extends OncePerRequestFilter {
 
     private void recordAuthFailure(HttpServletRequest request) {
         try {
-            auditLogService.recordIsolated(
-                    "anonymous",
-                    "admin.auth_failed",
-                    "auth",
-                    null,
-                    Map.of(
-                            "count", 1,
-                            "method", request.getMethod() == null ? "UNKNOWN" : request.getMethod()
-                    )
-            );
+            String clientIp = ClientIpResolver.resolve(request, properties.getTrustProxyHops());
+            String method = request.getMethod() == null ? "UNKNOWN" : request.getMethod();
+            auditLogService.recordAdminAuthFailure(clientIp, method);
         } catch (RuntimeException ex) {
             log.warn("Failed to record admin auth failure audit count=1 type={}", ex.getClass().getSimpleName());
         }

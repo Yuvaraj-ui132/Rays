@@ -6,8 +6,15 @@ export function requireStrongSecret(env, name) {
   if (!raw) {
     throw new Error(`Fail-closed security error: ${name} must be set`);
   }
-  if (raw.toLowerCase() === FORBIDDEN_DEFAULT) {
+  const lower = raw.toLowerCase();
+  if (lower === FORBIDDEN_DEFAULT) {
     throw new Error(`Fail-closed security error: ${name} must not be '${FORBIDDEN_DEFAULT}'`);
+  }
+  if (lower.startsWith("replace_with_")) {
+    throw new Error(`Fail-closed security error: ${name} must not use a 'replace_with_' placeholder`);
+  }
+  if (lower.includes("example") || lower.includes("placeholder")) {
+    throw new Error(`Fail-closed security error: ${name} must not contain placeholder text`);
   }
   if (Buffer.byteLength(raw, "utf8") < MIN_SECRET_BYTES) {
     throw new Error(`Fail-closed security error: ${name} must be at least ${MIN_SECRET_BYTES} bytes`);

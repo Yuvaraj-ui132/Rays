@@ -324,6 +324,7 @@ public class PaymentsProperties {
     public static class RateLimit {
         private int ipPerMinute = 300;
         private int keyPerMinute = 60;
+        private int callbackPerMinute = 1200;
         private int maxBuckets = 10_000;
 
         public int getIpPerMinute() {
@@ -340,6 +341,14 @@ public class PaymentsProperties {
 
         public void setKeyPerMinute(int keyPerMinute) {
             this.keyPerMinute = keyPerMinute;
+        }
+
+        public int getCallbackPerMinute() {
+            return callbackPerMinute;
+        }
+
+        public void setCallbackPerMinute(int callbackPerMinute) {
+            this.callbackPerMinute = callbackPerMinute;
         }
 
         public int getMaxBuckets() {

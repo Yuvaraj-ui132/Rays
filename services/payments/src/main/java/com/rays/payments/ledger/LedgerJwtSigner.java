@@ -1,5 +1,6 @@
 package com.rays.payments.ledger;
 
+import com.rays.payments.common.SecretValidator;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
@@ -38,13 +39,7 @@ public class LedgerJwtSigner {
             @Value("${payments.ledger.jwt-secret:}") String jwtSecret,
             @Value("${payments.ledger.jwt-issuer:ledgerguard}") String issuer,
             ObjectMapper objectMapper) {
-        String trimmed = jwtSecret == null ? "" : jwtSecret.trim();
-        byte[] bytes = trimmed.getBytes(StandardCharsets.UTF_8);
-        if (trimmed.isEmpty() || bytes.length < 32) {
-            throw new IllegalStateException(
-                    "Fail-closed security error: LEDGER_JWT_SECRET must be at least 32 bytes");
-        }
-        this.secretBytes = bytes;
+        this.secretBytes = SecretValidator.requireStrongSecretBytes("LEDGER_JWT_SECRET", jwtSecret);
         this.issuer = (issuer == null || issuer.isBlank()) ? "ledgerguard" : issuer.trim();
         this.objectMapper = objectMapper;
     }
