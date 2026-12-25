@@ -178,4 +178,43 @@ class AdminAuditLogIT {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.ok").value(true));
     }
+
+    @Test
+    void coalesces200FailedAdminAuthAttemptsIntoSingleAuditRowWithValidChain() throws Exception {
+        String burstIp = "10.99.88.77";
+        Integer beforeCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM admin_audit_log WHERE action = 'admin.auth_failed' AND details->>'clientIp' = ?",
+                Integer.class, burstIp);
+
+        for (int i = 0; i < 200; i++) {
+            mockMvc.perform(get("/v1/admin/merchants")
+                            .with(req -> { req.setRemoteAddr(burstIp); return req; })
+                            .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, BAD_TOKEN))
+                    .andExpect(status().isUnauthorized());
+        }
+
+        // Before flush: zero DB rows written during burst (no advisory lock contention)
+        Integer midBurstCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM admin_audit_log WHERE action = 'admin.auth_failed' AND details->>'clientIp' = ?",
+                Integer.class, burstIp);
+        assertThat(midBurstCount).isEqualTo(beforeCount == null ? 0 : beforeCount);
+
+        // Listing audit flushes pending coalesced failures into exactly ONE row
+        mockMvc.perform(get("/v1/admin/audit?limit=10")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN))
+                .andExpect(status().isOk());
+
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT details->>'count' AS cnt, details->>'suppressed' AS sup FROM admin_audit_log WHERE action = 'admin.auth_failed' AND details->>'clientIp' = ?",
+                burstIp);
+        assertThat(rows).hasSize(1);
+        assertThat(rows.getFirst().get("cnt")).isEqualTo("200");
+        assertThat(rows.getFirst().get("sup")).isEqualTo("199");
+
+        // Hash chain stays completely valid
+        mockMvc.perform(get("/v1/admin/audit/verify")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ok").value(true));
+    }
 }

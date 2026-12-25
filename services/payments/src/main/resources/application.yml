@@ -77,6 +77,7 @@ payments:
   rate-limit:
     ip-per-minute: ${PAYMENTS_RATE_LIMIT_IP_PER_MINUTE:300}
     key-per-minute: ${PAYMENTS_RATE_LIMIT_KEY_PER_MINUTE:60}
+    callback-per-minute: ${PAYMENTS_RATE_LIMIT_CALLBACK_PER_MINUTE:1200}
     max-buckets: ${PAYMENTS_RATE_LIMIT_MAX_BUCKETS:10000}
   idempotency:
     ttl-hours: 24

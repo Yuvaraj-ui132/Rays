@@ -1,8 +1,8 @@
-# Merchant Webhooks (`hookmend v2.0.0`)
+# Merchant Webhooks (`hookmend v2.1.1`)
 
-> **Note for Rays:** `hookmend` and the demo `merchant-receiver` are not included in this repository's Docker Compose stack. Webhook delivery is wired and demonstrated in the [Rayspay](https://github.com/Yuvaraj-ui132/Rayspay) repository and verified in CI against `hookmend v2.0.0`. In Rays, `infra/docker-compose.yml` sets `OUTBOX_RELAY_ENABLED=false` so the `payments` service starts without `hookmend` and keeps events as `PENDING` rows in `outbox_events`.
+> **Note for Rays:** `hookmend` and the demo `merchant-receiver` are not included in this repository's Docker Compose stack. Webhook delivery is wired and demonstrated in the [Rayspay](https://github.com/Yuvaraj-ui132/Rayspay) repository and verified in CI against `hookmend v2.1.1` (pinned to peeled commit SHA `a2dc64e9be032fdb1e5d35847e9807607320454e`). In Rays, `infra/docker-compose.yml` sets `OUTBOX_RELAY_ENABLED=false` so the `payments` service starts without `hookmend` and keeps events as `PENDING` rows in `outbox_events`.
 
-> **TEST MODE ONLY — FAKE MONEY.** Webhooks are delivered through `hookmend v2.0.0` (API + BullMQ worker, MongoDB 7 `rs0`, Redis 7).
+> **TEST MODE ONLY — FAKE MONEY.** Webhooks are delivered through `hookmend v2.1.1` (API + BullMQ worker, MongoDB 7 `rs0`, Redis 7).
 
 ## 1. Registering an Endpoint
 
@@ -16,9 +16,9 @@ curl -sS -X POST http://127.0.0.1:8080/v1/webhook-endpoints \
   -d '{"url":"https://merchant.example/webhooks"}'
 ```
 
-- **URL rules:** `https://` only unless `PAYMENTS_ALLOW_INSECURE_WEBHOOKS=true` (local demo stack only), no embedded credentials, no `#fragment`, max `2048` characters, and checked by `RealCardDataGuard`.
-- **Backing source:** `services/payments` creates or updates a `hookmend` source with slug `m-<merchantId>` (`38` chars, fitting hookmend's 41-char limit), adapter `generic-hmac`, and shared env var name `RAYSPAY_INGEST_SECRET`, then provisions draft-07 JSON Schemas for all five event types via `POST /api/schemas` (`409 SCHEMA_EXISTS` treated as success).
-- **Manage:** `GET /v1/webhook-endpoints` lists caller endpoints; `DELETE /v1/webhook-endpoints/{id}` soft-deactivates the endpoint and its hookmend source.
+- **URL rules:** `https://` only unless `PAYMENTS_ALLOW_INSECURE_WEBHOOKS=true` (local demo stack only), no embedded credentials, no `#fragment`, max `2048` characters, and checked by `RealCardDataGuard`. When insecure webhooks are disabled, `WebhookUrlValidator` also rejects `localhost`, `*.localhost`, `*.internal`, `*.local`, IPv4 literals in loopback/private/link-local/metadata/CGNAT/multicast/reserved ranges (including decimal, octal, hex, and shorthand encodings), and IPv6 loopback/unspecified/ULA/link-local/multicast and IPv4-mapped forms. Hostnames are intentionally not DNS-resolved in Rays; DNS pinning runs in Hookmend delivery.
+- **Backing source & schema provisioning:** `services/payments` creates or updates a `hookmend` source with slug `m-<merchantId>` (`38` chars, fitting hookmend's 41-char limit), adapter `generic-hmac`, and shared env var name `RAYSPAY_INGEST_SECRET`, commits the endpoint row, and then **outside any database transaction** provisions Draft-07 JSON Schemas for all five event types via `POST /api/schemas` (`409 SCHEMA_EXISTS` treated as success). Responses expose `schemaStatus` (`pending`, `provisioned`, or `failed`) and `schemaLastError`. Provisioning failures never roll back or lose the endpoint; retry via audited admin endpoint `POST /v1/admin/webhooks/backfill-schemas`.
+- **Manage:** `GET /v1/webhook-endpoints` lists caller endpoints; `DELETE /v1/webhook-endpoints/{id}` soft-deactivates the endpoint and its hookmend source. `POST /v1/admin/webhooks/backfill-schemas` (`X-Admin-Token`) retries schema provisioning for active endpoints.
 
 ## 2. Event Types & Payload Contract
 
@@ -76,7 +76,7 @@ Example `payment.captured` payload (placeholders only):
 }
 ```
 
-## 3. Hookmend Ingest Contract (`generic-hmac`, `v2.0.0`)
+## 3. Hookmend Ingest Contract (`generic-hmac`, `v2.1.1`)
 
 Rays sends `POST /ingest/m-<merchantId>` to Hookmend with:
 - `content-type: application/json`

@@ -20,10 +20,20 @@ async function withServer(app, fn) {
 }
 
 describe("checkout server config and BFF", () => {
-  it("fails closed on missing, default, or short CHECKOUT_INTERNAL_SECRET", () => {
+  it("fails closed on missing, default, short, or placeholder CHECKOUT_INTERNAL_SECRET", () => {
     expect(() => loadConfig({})).toThrow();
     expect(() => loadConfig({ CHECKOUT_INTERNAL_SECRET: "change-me" })).toThrow();
+    expect(() => loadConfig({ CHECKOUT_INTERNAL_SECRET: "CHANGE-ME" })).toThrow();
     expect(() => loadConfig({ CHECKOUT_INTERNAL_SECRET: "too-short" })).toThrow();
+    expect(() =>
+      loadConfig({ CHECKOUT_INTERNAL_SECRET: "replace_with_at_least_32_byte_random_checkout_internal_secret" })
+    ).toThrow(/CHECKOUT_INTERNAL_SECRET/);
+    expect(() =>
+      loadConfig({ CHECKOUT_INTERNAL_SECRET: "this-is-an-example-secret-value-at-least-32-bytes" })
+    ).toThrow(/CHECKOUT_INTERNAL_SECRET/);
+    expect(() =>
+      loadConfig({ CHECKOUT_INTERNAL_SECRET: "this-is-a-placeholder-secret-value-at-least-32-bytes" })
+    ).toThrow(/CHECKOUT_INTERNAL_SECRET/);
     expect(loadConfig({ CHECKOUT_INTERNAL_SECRET: SECRET }).port).toBe(3002);
   });
 
