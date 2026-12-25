@@ -96,6 +96,9 @@ describe("config fail-closed rules", () => {
     expect(() =>
       loadConfig({ SIMULATOR_SHARED_SECRET: SIM_SECRET, PAYMENTS_PROCESSOR_SECRET: "too-short" })
     ).toThrow(/PAYMENTS_PROCESSOR_SECRET/);
+    expect(
+      loadConfig({ SIMULATOR_SHARED_SECRET: SIM_SECRET, RAYS_PROCESSOR_SECRET: PROC_SECRET }).paymentsProcessorSecret
+    ).toBe(PROC_SECRET);
   });
 });
 

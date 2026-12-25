@@ -36,7 +36,7 @@ Node 20 / Express 5 (ESM) service on the internal Docker Compose network (not pu
 - **Outbound (`simulator` → `payments` `POST /internal/processor-events`):** `HMAC-SHA256("<timestamp>.<eventId>.<rawBody>")` keyed with `PAYMENTS_PROCESSOR_SECRET` (headers `X-Rayspay-Timestamp`, `X-Rayspay-Signature`).
 - **Deterministic `eventId`:** SHA-256-derived v5 UUID from `(paymentId, eventType)`, so retries and `duplicate_callback` deliver the identical event.
 - **Retries:** Exponential backoff with jitter (max `6` attempts) on network errors, `429`, and `5xx`. Other `4xx` responses (including `401` and `404`) are permanent: logged (status only, no secrets/bodies) and dropped.
-- **Fail-closed startup:** Crashes immediately if `SIMULATOR_SHARED_SECRET` or `PAYMENTS_PROCESSOR_SECRET` is missing, shorter than 32 bytes, or equals `change-me`.
+- **Fail-closed startup:** Crashes immediately if `SIMULATOR_SHARED_SECRET` or `RAYS_PROCESSOR_SECRET` (fallback: `PAYMENTS_PROCESSOR_SECRET`) is missing, shorter than 32 bytes, or equals `change-me`.
 
 ## Known Limits
 
