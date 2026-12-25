@@ -1,8 +1,8 @@
 {
-  "name": "@rayspay/simulator",
+  "name": "@rays/simulator",
   "version": "0.1.0",
   "private": true,
-  "description": "Test-mode fake payment processor simulator for Rayspay (fake money only).",
+  "description": "Test-mode fake payment processor simulator for Rays (fake money only).",
   "type": "module",
   "engines": {
     "node": ">=20"

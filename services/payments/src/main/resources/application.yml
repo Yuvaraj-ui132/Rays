@@ -37,7 +37,7 @@ management:
 
 payments:
   admin-token: ${PAYMENTS_ADMIN_TOKEN:}
-  processor-secret: ${PAYMENTS_PROCESSOR_SECRET:}
+  processor-secret: ${RAYS_PROCESSOR_SECRET:${PAYMENTS_PROCESSOR_SECRET:}}
   max-amount-paise: ${PAYMENTS_MAX_AMOUNT_PAISE:10000000}
   max-body-bytes: ${PAYMENTS_MAX_BODY_BYTES:16384}
   trust-proxy-hops: ${PAYMENTS_TRUST_PROXY_HOPS:0}
@@ -61,7 +61,7 @@ payments:
   hookmend:
     base-url: ${HOOKMEND_BASE_URL:http://127.0.0.1:3000}
     admin-token: ${HOOKMEND_ADMIN_TOKEN:}
-    ingest-secret: ${HOOKMEND_INGEST_SECRET:}
+    ingest-secret: ${HOOKMEND_INGEST_SECRET:${RAYS_INGEST_SECRET:${RAYSPAY_INGEST_SECRET:}}}
     source-secret-env-var: ${HOOKMEND_SOURCE_SECRET_ENV_VAR:RAYSPAY_INGEST_SECRET}
     connect-timeout-ms: ${HOOKMEND_CONNECT_TIMEOUT_MS:2000}
     read-timeout-ms: ${HOOKMEND_READ_TIMEOUT_MS:5000}

@@ -29,7 +29,9 @@ function parsePositiveInt(env, name, fallback) {
 
 export function loadConfig(env = process.env) {
   const simulatorSharedSecret = requireStrongSecret(env, "SIMULATOR_SHARED_SECRET");
-  const paymentsProcessorSecret = requireStrongSecret(env, "PAYMENTS_PROCESSOR_SECRET");
+  const hasRaysProc = env.RAYS_PROCESSOR_SECRET !== undefined && String(env.RAYS_PROCESSOR_SECRET).trim() !== "";
+  const processorSecretVar = hasRaysProc ? "RAYS_PROCESSOR_SECRET" : "PAYMENTS_PROCESSOR_SECRET";
+  const paymentsProcessorSecret = requireStrongSecret(env, processorSecretVar);
   const paymentsBaseUrl = (env.PAYMENTS_BASE_URL ?? "http://127.0.0.1:8080").trim().replace(/\/+$/, "");
 
   const weights = {

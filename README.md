@@ -217,8 +217,8 @@ All `10/10` PR/main checks pass: `Hookmend v2.1.1 Integration`, `Payments Servic
 - [x] Configurable fee payer (`fee_payer`: `merchant` or `customer`) (`v0.2.0`)
 - [x] Append-only SHA-256 hash-chained admin audit log (`/v1/admin/audit`) (`v0.2.0`)
 - [x] Per-merchant Draft-07 schema provisioning, out-of-TX provisioning (`V7`), and pinned Hookmend `v2.1.1` CI integration (`v0.3.0`)
-- [ ] Per-merchant ingest secret wiring (zero-downtime rotation documented for shared secret in `docs/WEBHOOKS.md`)
-- [ ] Rename Java package names (`com.rayspay.payments`) and env vars (`RAYSPAY_*`, `PAYMENTS_PROCESSOR_SECRET`) to Rays names
+- [x] Rename Java package (`com.rays.payments`), Maven `groupId` (`com.rays`), simulator package (`@rays/simulator`), and add `RAYS_*` env var aliases with legacy fallbacks (`RAYSPAY_*`, `PAYMENTS_PROCESSOR_SECRET`)
+- [ ] Per-merchant ingest secret wiring *(waits on Hookmend encrypted per-source ingest secrets; zero-downtime rotation documented in [docs/WEBHOOKS.md](./docs/WEBHOOKS.md))*
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
