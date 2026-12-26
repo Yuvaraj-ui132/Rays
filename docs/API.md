@@ -4,7 +4,7 @@
 
 All `/v1/**` endpoints require `Authorization: Bearer rk_test_xxx` (obtained once from `POST /internal/merchants`) and return JSON. Every response includes `X-Request-Id`. Errors always follow `{ "code": "...", "message": "...", "requestId": "..." }` with no stack traces.
 
-Rate limits are **single-instance and in-memory** (default `300/min` per IP before authentication, `60/min` per API key after authentication; `429` includes `Retry-After`).
+Rate limits are **single-instance and in-memory** (default `300/min` per IP before authentication, `1200/min` per IP for signed callbacks `/internal/processor-events` and `/internal/checkout/*` via `PAYMENTS_RATE_LIMIT_CALLBACK_PER_MINUTE`, and `60/min` per API key after authentication; `429` includes `Retry-After`).
 
 ---
 
@@ -167,11 +167,12 @@ Receives HMAC-signed authorization outcomes from the simulator. Not reachable wi
 
 ### Webhook Endpoints — `/v1/webhook-endpoints`
 
-Register, list, and deactivate the merchant's webhook destination (one active endpoint per merchant in `v1`). Backed by `hookmend` `v1.0.0` sources (`m-<merchantId>`). See [docs/WEBHOOKS.md](./WEBHOOKS.md) for event payloads and signature verification.
+Register, list, and deactivate the merchant's webhook destination (one active endpoint per merchant in `v1`). Backed by `hookmend` `v2.1.1` sources (`m-<merchantId>`). See [docs/WEBHOOKS.md](./WEBHOOKS.md) for event payloads, SSRF rules, and signature verification.
 
-- `POST /v1/webhook-endpoints` (`Authorization: Bearer rk_test_xxx`, `Idempotency-Key`, body `{"url":"https://..."}`): returns `201` with `{ id, url, active, hookmendSlug, createdAt, updatedAt }` (`503 WEBHOOK_GATEWAY_UNAVAILABLE` if hookmend is unreachable; nothing stored).
-- `GET /v1/webhook-endpoints`: returns `200 { "data": [ ... ] }`.
+- `POST /v1/webhook-endpoints` (`Authorization: Bearer rk_test_xxx`, `Idempotency-Key`, body `{"url":"https://..."}`): returns `201` with `{ id, url, active, hookmendSlug, schemaStatus, schemaLastError, createdAt, updatedAt }` (`503 WEBHOOK_GATEWAY_UNAVAILABLE` if hookmend source upsert fails; nothing stored). Draft-07 event schemas are provisioned **outside** the DB transaction; schema errors leave the endpoint active with `schemaStatus: "failed"` and `schemaLastError` set.
+- `GET /v1/webhook-endpoints`: returns `200 { "data": [ ... ] }` including `schemaStatus` and `schemaLastError`.
 - `DELETE /v1/webhook-endpoints/{id}`: soft-deactivates endpoint and hookmend source (`404` for missing or other merchant's endpoint).
+- `POST /v1/admin/webhooks/backfill-schemas` (`X-Admin-Token`): audited admin endpoint that retries Draft-07 schema provisioning for active endpoints (treats `409 SCHEMA_EXISTS` as success and returns `{ sourcesProcessed, created, alreadyExists, failed }`).
 
 ### Get Payment — `GET /v1/payments/{id}`
 

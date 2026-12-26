@@ -96,6 +96,30 @@ describe("config fail-closed rules", () => {
     expect(() =>
       loadConfig({ SIMULATOR_SHARED_SECRET: SIM_SECRET, PAYMENTS_PROCESSOR_SECRET: "too-short" })
     ).toThrow(/PAYMENTS_PROCESSOR_SECRET/);
+    expect(() =>
+      loadConfig({
+        SIMULATOR_SHARED_SECRET: "replace_with_at_least_32_byte_random_simulator_secret",
+        PAYMENTS_PROCESSOR_SECRET: PROC_SECRET
+      })
+    ).toThrow(/SIMULATOR_SHARED_SECRET/);
+    expect(() =>
+      loadConfig({
+        SIMULATOR_SHARED_SECRET: SIM_SECRET,
+        PAYMENTS_PROCESSOR_SECRET: "replace_with_at_least_32_byte_random_processor_secret"
+      })
+    ).toThrow(/PAYMENTS_PROCESSOR_SECRET/);
+    expect(() =>
+      loadConfig({
+        SIMULATOR_SHARED_SECRET: "this-is-an-example-secret-value-at-least-32-bytes",
+        PAYMENTS_PROCESSOR_SECRET: PROC_SECRET
+      })
+    ).toThrow(/SIMULATOR_SHARED_SECRET/);
+    expect(() =>
+      loadConfig({
+        SIMULATOR_SHARED_SECRET: SIM_SECRET,
+        PAYMENTS_PROCESSOR_SECRET: "this-is-a-placeholder-secret-value-at-least-32-bytes"
+      })
+    ).toThrow(/PAYMENTS_PROCESSOR_SECRET/);
     expect(
       loadConfig({ SIMULATOR_SHARED_SECRET: SIM_SECRET, RAYS_PROCESSOR_SECRET: PROC_SECRET }).paymentsProcessorSecret
     ).toBe(PROC_SECRET);

@@ -13,7 +13,7 @@
 
     <groupId>com.rays</groupId>
     <artifactId>payments</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.3.1</version>
     <name>Rays Payments Service</name>
     <description>Test-mode payments API, state machine, idempotency, and outbox foundation</description>
 

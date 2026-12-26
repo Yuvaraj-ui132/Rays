@@ -609,9 +609,13 @@ class WebhookAndOutboxIT {
         Integer authFailsBefore = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM admin_audit_log WHERE action = 'admin.auth_failed'", Integer.class);
 
-        // Unauthorized without admin token -> 401 and audit entry written
+        // Unauthorized without admin token -> 401 and audit entry written (coalesced until flush)
         mockMvc.perform(post("/v1/admin/webhooks/backfill-schemas"))
                 .andExpect(status().isUnauthorized());
+
+        mockMvc.perform(get("/v1/admin/audit?limit=1")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, TEST_ADMIN_TOKEN))
+                .andExpect(status().isOk());
 
         Integer authFailsAfter = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM admin_audit_log WHERE action = 'admin.auth_failed'", Integer.class);

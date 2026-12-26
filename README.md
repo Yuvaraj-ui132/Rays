@@ -195,14 +195,16 @@ All `10/10` PR/main checks pass: `Hookmend v2.1.1 Integration`, `Payments Servic
 - [docs/SIMULATOR.md](./docs/SIMULATOR.md) — scenarios, delays, signing, and limits
 - [docs/LEDGER-CONTRACT.md](./docs/LEDGER-CONTRACT.md) — LedgerGuard `v1.0.1` REST contract
 - [docs/WEBHOOKS.md](./docs/WEBHOOKS.md) — Hookmend contract (used when wired in Rayspay)
+- [CHANGELOG.md](./CHANGELOG.md) — release history and migration notes
 
 ### Known Limitations
 
 - **Fake money only:** No real cards, banks, UPI, or payouts. A best-effort Luhn check rejects card-like strings.
 - **No webhook delivery in this stack:** `hookmend` and the demo merchant receiver are not included here; `outbox_events` holds rows as `PENDING` until an external Hookmend is configured. In CI, `hookmend-integration.yml` tests against pinned Hookmend `v2.1.1`.
 - **Schema evolution & shared ingest secret:** Draft-07 event schemas provisioned on Hookmend set `additionalProperties: true` so additive fields are tolerated while removals or type changes are quarantined. All merchant sources share one ingest secret (`RAYSPAY_INGEST_SECRET`) as a documented design trade-off; rotate it with zero downtime via Hookmend `v2.1.0+` overlap rotation (see [docs/WEBHOOKS.md](./docs/WEBHOOKS.md)).
-- **Hookmend startup secrets still checked:** `HookmendClient` validates `HOOKMEND_ADMIN_TOKEN` (>= 24 chars) and `RAYSPAY_INGEST_SECRET` (>= 32 bytes) when `payments` starts, even with `OUTBOX_RELAY_ENABLED=false`. The secret-generation scripts populate them automatically.
-- **DB locks held during HTTP calls:** LedgerGuard capture/refund calls (and `OutboxRelay` when enabled) hold database locks and pooled connections during outbound HTTP calls (default pool size `16`).
+- **Hookmend startup secrets still checked:** `HookmendClient` (and all other services via shared `SecretValidator` / `requireStrongSecret`) rejects blank, shorter-than-32-byte, `change-me`, `replace_with_*`, and `example`/`placeholder` secret values at startup, even with `OUTBOX_RELAY_ENABLED=false`. Generate valid random values with `scripts/gen-dev-secrets.sh` or `scripts/gen-dev-secrets.ps1`.
+- **DB locks held during HTTP calls:** `PaymentApiService`, `OutboxRelay` (when enabled), `CheckoutInternalService`, and `WebhookEndpointService` (source sync/deactivation; schema provisioning runs outside the TX) hold database connections/locks during outbound HTTP calls (default Hikari pool size `16`). See [docs/DESIGN.md](./docs/DESIGN.md#10-known-limitations).
+- **Rate limits & audit coalescing:** In-memory single-instance limits (`300/min` IP, `1200/min` signed callbacks via `PAYMENTS_RATE_LIMIT_CALLBACK_PER_MINUTE`, `60/min` API key). Failed `X-Admin-Token` attempts coalesce in memory per client IP per rolling minute into one `admin.auth_failed` audit row.
 - **Sandbox reversal approver:** Automatic approval by `rayspay-sandbox-approver` satisfies LedgerGuard's distinct-identity rule for test mode only; it is not real four-eyes control.
 - **In-memory simulator callbacks:** Pending callbacks live in memory and are lost if the simulator restarts.
 - **Single currency and full refunds only:** `INR` integer paise only; partial refunds are not implemented.

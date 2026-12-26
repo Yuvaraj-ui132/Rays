@@ -1,19 +1,34 @@
 export const MIN_SECRET_BYTES = 32;
 const FORBIDDEN_DEFAULT = "change-me";
 
+export function requireStrongSecret(env, name) {
+  const raw = String(env[name] || "").trim();
+  if (!raw) {
+    throw new Error(`Fail-closed security error: ${name} must be set`);
+  }
+  const lower = raw.toLowerCase();
+  if (lower === FORBIDDEN_DEFAULT) {
+    throw new Error(`Fail-closed security error: ${name} must not be '${FORBIDDEN_DEFAULT}'`);
+  }
+  if (lower.startsWith("replace_with_")) {
+    throw new Error(`Fail-closed security error: ${name} must not use a 'replace_with_' placeholder`);
+  }
+  if (lower.includes("example") || lower.includes("placeholder")) {
+    throw new Error(`Fail-closed security error: ${name} must not contain placeholder text`);
+  }
+  if (Buffer.byteLength(raw, "utf8") < MIN_SECRET_BYTES) {
+    throw new Error(`Fail-closed security error: ${name} must be at least ${MIN_SECRET_BYTES} bytes`);
+  }
+  return raw;
+}
+
 export function loadConfig(env = process.env) {
   const port = parseInt(env.PORT || "3002", 10);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("PORT must be an integer between 1 and 65535");
   }
 
-  const internalSecret = String(env.CHECKOUT_INTERNAL_SECRET || "").trim();
-  if (!internalSecret || internalSecret.toLowerCase() === FORBIDDEN_DEFAULT) {
-    throw new Error("CHECKOUT_INTERNAL_SECRET must be set and not 'change-me'");
-  }
-  if (Buffer.byteLength(internalSecret, "utf8") < MIN_SECRET_BYTES) {
-    throw new Error(`CHECKOUT_INTERNAL_SECRET must be at least ${MIN_SECRET_BYTES} bytes`);
-  }
+  const internalSecret = requireStrongSecret(env, "CHECKOUT_INTERNAL_SECRET");
 
   const paymentsBaseUrl = String(env.PAYMENTS_BASE_URL || "http://127.0.0.1:8080")
     .trim()

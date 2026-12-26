@@ -18,11 +18,11 @@ Non-goals
 
 | Component | Location | Tech | Responsibility |
 | --- | --- | --- | --- |
-| **Payments service** | `services/payments` | Java 21, Spring Boot, PostgreSQL, Flyway | Public `/v1` API (payments, checkout sessions, fees, admin & hash-chained audit log), merchant API keys, payment state machine, idempotency, LedgerGuard client, simulator client, and transactional outbox. |
+| **Payments service** | `services/payments` | Java 21, Spring Boot `4.2.1`, PostgreSQL, Flyway (`V1`–`V7`) | Public `/v1` API (payments, checkout sessions, fees, admin & hash-chained audit log), merchant API keys, payment state machine, idempotency, LedgerGuard client, simulator client, and transactional outbox. |
 | **Hosted checkout** | `services/checkout` | Node 20, Express 5, React 18, Vite 6.4.6 | Customer-facing hosted checkout page (`/c/:token`) with strict CSP, no card-number inputs, sandbox UPI QR page, and polling over HMAC-signed `/internal/checkout/*`. |
 | **Simulator** | `services/simulator` | Node 20, Express 5 | Acts as the bank: runs configurable test scenarios and sends HMAC-signed authorization callbacks to `payments`. |
 | **LedgerGuard** (external image) | `ghcr.io/yuvaraj-ui132/ledgerguard:v1.0.1` | Java 21, Spring Boot, PostgreSQL | Double-entry ledger core consumed over REST. Not copied into this repo. |
-| **Hookmend** (external, optional) | `hookmend v2.0.0` | Node 20, Express 5, MongoDB, Redis | Optional webhook delivery gateway used in [Rayspay](https://github.com/Yuvaraj-ui132/Rayspay) and tested in CI against `v2.0.0`. Not started by Rays Compose. |
+| **Hookmend** (external, optional) | `hookmend v2.1.1` | Node 20, Express 5, MongoDB, Redis | Optional webhook delivery gateway used in [Rayspay](https://github.com/Yuvaraj-ui132/Rayspay) and tested in CI against `v2.1.1` (`a2dc64e9be032fdb1e5d35847e9807607320454e`). Not started by Rays Compose. |
 
 ## 3. Money rules
 
@@ -76,7 +76,7 @@ Allowed transitions:
 
 - Every state change writes an outbox row into `outbox_events` in the same database transaction.
 - When `OUTBOX_RELAY_ENABLED=false` (the default in Rays Compose), `payments` starts normally without Hookmend and leaves rows as `PENDING` in `outbox_events`.
-- When Hookmend (`v2.0.0`) is running and `OUTBOX_RELAY_ENABLED=true`, `OutboxRelay` claims `PENDING` rows with `FOR UPDATE SKIP LOCKED` and posts them to `POST /ingest/m-<merchantId>` on Hookmend with `x-gateway-timestamp` (integer ms, `±300 s`), `x-gateway-delivery-id` (matching `^[A-Za-z0-9_-]{8,128}$`), and `x-gateway-signature` (`"sha256=" + hex HMAC-SHA256(secret, "${timestampMs}.${deliveryId}.${rawBody}")`). JSON bodies carry a string `event` field. `200` = accepted or duplicate, `401` = bad signature or replay, other `4xx` = rejected.
+- When Hookmend (`v2.1.1`) is running and `OUTBOX_RELAY_ENABLED=true`, `OutboxRelay` claims `PENDING` rows with `FOR UPDATE SKIP LOCKED` and posts them to `POST /ingest/m-<merchantId>` on Hookmend with `x-gateway-timestamp` (integer ms, `±300 s`), `x-gateway-delivery-id` (matching `^[A-Za-z0-9_-]{8,128}$`), and `x-gateway-signature` (`"sha256=" + hex HMAC-SHA256(secret, "${timestampMs}.${deliveryId}.${rawBody}")`). JSON bodies carry a string `event` field. `200` = accepted or duplicate, `401` = bad signature or replay, other `4xx` = rejected.
 - Webhook registration, delivery retries, and the demo merchant receiver are shown in [Rayspay](https://github.com/Yuvaraj-ui132/Rayspay). See [docs/WEBHOOKS.md](./WEBHOOKS.md) for the contract.
 
 ## 8. API and idempotency
@@ -90,7 +90,27 @@ Allowed transitions:
 
 - Merchant API keys use prefix `rk_test_`, are shown once, and are stored only as hashes.
 - Best-effort Luhn check rejects card-like 13–19 digit strings.
-- Rate limits per IP and per API key, plus request body size limits.
-- Secrets come only from environment variables; startup fails if required secrets are missing or weak.
+- Rate limits per IP (`PAYMENTS_RATE_LIMIT_IP_PER_MINUTE`, default `300`), separate ceiling for signed callbacks (`PAYMENTS_RATE_LIMIT_CALLBACK_PER_MINUTE`, default `1200`), and per API key (`PAYMENTS_RATE_LIMIT_KEY_PER_MINUTE`, default `60`), plus request body size limits.
+- Secrets come only from environment variables; shared startup validation (`SecretValidator` / `requireStrongSecret`) fails closed if any secret is blank, shorter than 32 UTF-8 bytes, `change-me`, `replace_with_*`, or contains `example`/`placeholder`.
+- `WebhookUrlValidator` blocks localhost, internal/local domains, userinfo, and private/loopback/link-local/metadata/CGNAT/multicast/reserved IPv4 (including decimal/octal/hex/shorthand encodings) and IPv6 literals when insecure webhooks are disabled (DNS resolution/pinning runs in Hookmend delivery).
+- Failed `X-Admin-Token` attempts are coalesced in memory per client IP per rolling minute into a single `admin.auth_failed` audit row (`clientIp`, `count`, `suppressed`) without taking the global advisory lock on every attempt.
 - PostgreSQL runs LedgerGuard and `payments` in separate databases with separate roles.
 - Dependencies are checked by Dependabot and CodeQL; GitHub Actions are pinned to full commit SHAs with read-only permissions (except `packages: write` in the tag-only release job).
+
+## 10. Known limitations
+
+### Database transactions and row locks held during outbound HTTP calls
+
+The following call sites hold a PostgreSQL connection (and, where noted, a row lock) while waiting on outbound HTTP I/O. Concurrency through these paths is therefore bounded by the Hikari connection pool size (`16` by default via `PAYMENTS_DB_POOL_SIZE`): slow or stalled downstreams can exhaust the pool until requests time out.
+
+| Class | Outbound HTTP call held in TX | Lock / pool impact |
+| --- | --- | --- |
+| `PaymentApiService` | `simulatorClient.requestAuthorization(...)` (confirm); `ledgerClient.postCaptureJournal(...)` (capture); `ledgerClient.reverseJournal(...)` (refund) | Holds payment row lock (`FOR UPDATE`) and a pooled DB connection for up to the HTTP read timeout (`5 s`). |
+| `OutboxRelay` | `hookmendClient.ingestEvent(...)` (when `OUTBOX_RELAY_ENABLED=true`) | Holds `FOR UPDATE SKIP LOCKED` claim on outbox row and a pooled DB connection for the duration of the ingest HTTP call. |
+| `CheckoutInternalService` | `simulatorClient.requestAuthorization(...)` during `/internal/checkout/pay` | Holds checkout session row lock and a pooled DB connection while calling the simulator. |
+| `WebhookEndpointService` | `hookmendClient.upsertMerchantSource(...)` during `registerEndpoint` and `hookmendClient.deactivateSource(...)` during `deleteEndpoint` | Holds a pooled DB connection during source sync/deactivation (and `FOR UPDATE` row lock on delete). **Schema provisioning** (`provisionAllSchemas`) runs strictly **outside** any transaction after the endpoint row commits. |
+
+Other sandbox limitations:
+- **Shared Hookmend ingest secret:** All merchant sources share one ingest secret env var (zero-downtime rotation documented in [docs/WEBHOOKS.md](./WEBHOOKS.md)).
+- **Sandbox reversal approver:** Automatic approval by `rayspay-sandbox-approver` satisfies LedgerGuard's distinct-identity check for test mode only, not real four-eyes control.
+- **Test mode only:** Fake money only; not audited or intended for real payment card or bank data.

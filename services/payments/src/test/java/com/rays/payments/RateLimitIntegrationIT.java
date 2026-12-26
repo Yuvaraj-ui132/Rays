@@ -53,6 +53,7 @@ class RateLimitIntegrationIT {
         registry.add("payments.ledger.bootstrap-on-startup", () -> false);
         registry.add("payments.rate-limit.ip-per-minute", () -> 4);
         registry.add("payments.rate-limit.key-per-minute", () -> 2);
+        registry.add("payments.rate-limit.callback-per-minute", () -> 5);
         registry.add("payments.idempotency.cleanup-enabled", () -> false);
     }
 
@@ -99,5 +100,47 @@ class RateLimitIntegrationIT {
                 .andExpect(status().isTooManyRequests())
                 .andExpect(header().exists(HttpHeaders.RETRY_AFTER))
                 .andExpect(jsonPath("$.code").value("RATE_LIMIT_EXCEEDED"));
+    }
+
+    @Test
+    void enforcesSeparateCallbackRateLimitOnProcessorAndCheckoutInternalPaths() throws Exception {
+        // Callback limit = 5 per minute (separate from /v1/** IP limit = 4)
+        for (int i = 0; i < 5; i++) {
+            mockMvc.perform(post("/internal/processor-events")
+                            .with(req -> { req.setRemoteAddr("10.30.0.1"); return req; })
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{}"))
+                    .andExpect(status().isUnauthorized());
+        }
+        mockMvc.perform(post("/internal/processor-events")
+                        .with(req -> { req.setRemoteAddr("10.30.0.1"); return req; })
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().exists(HttpHeaders.RETRY_AFTER))
+                .andExpect(jsonPath("$.code").value("RATE_LIMIT_EXCEEDED"));
+
+        // Separate IP hitting /internal/checkout/lookup also limited cleanly after 5
+        for (int i = 0; i < 5; i++) {
+            mockMvc.perform(post("/internal/checkout/lookup")
+                            .with(req -> { req.setRemoteAddr("10.30.0.2"); return req; })
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{}"))
+                    .andExpect(status().isUnauthorized());
+        }
+        mockMvc.perform(post("/internal/checkout/lookup")
+                        .with(req -> { req.setRemoteAddr("10.30.0.2"); return req; })
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().exists(HttpHeaders.RETRY_AFTER))
+                .andExpect(jsonPath("$.code").value("RATE_LIMIT_EXCEEDED"));
+
+        // Different IP is unaffected (simulating normal e2e volume below ceiling)
+        mockMvc.perform(post("/internal/checkout/lookup")
+                        .with(req -> { req.setRemoteAddr("10.30.0.3"); return req; })
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isUnauthorized());
     }
 }

@@ -1,5 +1,6 @@
 package com.rays.payments.checkout;
 
+import com.rays.payments.common.SecretValidator;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -20,9 +21,8 @@ import java.util.HexFormat;
 @Component
 public class CheckoutInternalSecretValidator {
 
-    public static final int MIN_SECRET_BYTES = 32;
+    public static final int MIN_SECRET_BYTES = SecretValidator.MIN_SECRET_BYTES;
     public static final long MAX_CLOCK_SKEW_SECONDS = 300L;
-    private static final String FORBIDDEN_DEFAULT = "change-me";
     private static final String HMAC_ALG = "HmacSHA256";
     private static final HexFormat HEX = HexFormat.of();
 
@@ -35,21 +35,7 @@ public class CheckoutInternalSecretValidator {
     }
 
     CheckoutInternalSecretValidator(String secret, Clock clock) {
-        String trimmed = secret == null ? "" : secret.trim();
-        byte[] bytes = trimmed.getBytes(StandardCharsets.UTF_8);
-        if (trimmed.isEmpty()) {
-            throw new IllegalStateException("Fail-closed security error: CHECKOUT_INTERNAL_SECRET must be set");
-        }
-        if (FORBIDDEN_DEFAULT.equalsIgnoreCase(trimmed)) {
-            throw new IllegalStateException(
-                    "Fail-closed security error: CHECKOUT_INTERNAL_SECRET must not be 'change-me'");
-        }
-        if (bytes.length < MIN_SECRET_BYTES) {
-            throw new IllegalStateException(
-                    "Fail-closed security error: CHECKOUT_INTERNAL_SECRET must be at least "
-                            + MIN_SECRET_BYTES + " bytes");
-        }
-        this.secretBytes = bytes;
+        this.secretBytes = SecretValidator.requireStrongSecretBytes("CHECKOUT_INTERNAL_SECRET", secret);
         this.clock = clock;
     }
 

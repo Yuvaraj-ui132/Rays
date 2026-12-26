@@ -2,6 +2,7 @@ package com.rays.payments.simulator;
 
 import com.rays.payments.common.ApiException;
 import com.rays.payments.common.PaymentsProperties;
+import com.rays.payments.common.SecretValidator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -42,10 +43,9 @@ public class SimulatorClient {
     public static final String TIMESTAMP_HEADER = "X-Rayspay-Timestamp";
     public static final String REQUEST_ID_HEADER = "X-Rayspay-Request-Id";
     public static final String SIGNATURE_HEADER = "X-Rayspay-Signature";
-    public static final int MIN_SECRET_BYTES = 32;
+    public static final int MIN_SECRET_BYTES = SecretValidator.MIN_SECRET_BYTES;
 
     private static final Logger log = LoggerFactory.getLogger(SimulatorClient.class);
-    private static final String FORBIDDEN_DEFAULT = "change-me";
     private static final String HMAC_ALG = "HmacSHA256";
     private static final HexFormat HEX = HexFormat.of();
 
@@ -78,23 +78,8 @@ public class SimulatorClient {
             int readTimeoutMs,
             ObjectMapper objectMapper,
             Clock clock) {
-        String trimmed = sharedSecret == null ? "" : sharedSecret.trim();
-        byte[] bytes = trimmed.getBytes(StandardCharsets.UTF_8);
-        if (trimmed.isEmpty()) {
-            throw new IllegalStateException(
-                    "Fail-closed security error: SIMULATOR_SHARED_SECRET must be set");
-        }
-        if (FORBIDDEN_DEFAULT.equalsIgnoreCase(trimmed)) {
-            throw new IllegalStateException(
-                    "Fail-closed security error: SIMULATOR_SHARED_SECRET must not be 'change-me'");
-        }
-        if (bytes.length < MIN_SECRET_BYTES) {
-            throw new IllegalStateException(
-                    "Fail-closed security error: SIMULATOR_SHARED_SECRET must be at least "
-                            + MIN_SECRET_BYTES + " bytes");
-        }
+        this.secretBytes = SecretValidator.requireStrongSecretBytes("SIMULATOR_SHARED_SECRET", sharedSecret);
         this.baseUrl = (baseUrl == null ? "http://127.0.0.1:8082" : baseUrl.trim()).replaceAll("/+$", "");
-        this.secretBytes = bytes;
         this.readTimeout = Duration.ofMillis(Math.max(100, readTimeoutMs));
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofMillis(Math.max(100, connectTimeoutMs)))

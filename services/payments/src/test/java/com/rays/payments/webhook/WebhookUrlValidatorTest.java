@@ -69,4 +69,48 @@ class WebhookUrlValidatorTest {
                     assertThat(apiEx.getMessage()).doesNotContain(pan);
                 });
     }
+
+    @Test
+    void rejectsPrivateLoopbackMetadataHostsAndEncodedIpsWhenInsecureDisabled() {
+        for (String blocked : new String[]{
+                "https://localhost/hook",
+                "https://LOCALHOST./hook",
+                "https://sub.localhost/hook",
+                "https://payments.internal/hook",
+                "https://printer.local/hook",
+                "https://127.0.0.1/hook",
+                "https://127.1/hook",
+                "https://2130706433/hook",
+                "https://0177.0.0.1/hook",
+                "https://0x7f.1/hook",
+                "https://0x7f000001/hook",
+                "https://10.0.0.1/hook",
+                "https://172.16.0.1/hook",
+                "https://172.31.255.254/hook",
+                "https://192.168.1.10/hook",
+                "https://169.254.169.254/latest/meta-data/",
+                "https://0.0.0.0/hook",
+                "https://100.64.0.1/hook",
+                "https://[::1]/hook",
+                "https://[::]/hook",
+                "https://[fc00::1]/hook",
+                "https://[fd12:3456::1]/hook",
+                "https://[fe80::1]/hook",
+                "https://[::ffff:127.0.0.1]/hook",
+                "https://[::ffff:7f00:1]/hook",
+                "https://[::ffff:169.254.169.254]/hook",
+                "https://user:pass@public.example/hook"
+        }) {
+            assertThatThrownBy(() -> WebhookUrlValidator.validate(blocked, false))
+                    .as("Expected blocked URL: %s", blocked)
+                    .isInstanceOf(ApiException.class)
+                    .satisfies(ex -> assertThat(((ApiException) ex).getCode()).isEqualTo("INVALID_WEBHOOK_URL"));
+        }
+
+        // Valid public HTTPS URLs (including public IPv4 literal) still pass
+        assertThat(WebhookUrlValidator.validate("https://hooks.stripe.com/events", false))
+                .isEqualTo("https://hooks.stripe.com/events");
+        assertThat(WebhookUrlValidator.validate("https://93.184.216.34/webhook", false))
+                .isEqualTo("https://93.184.216.34/webhook");
+    }
 }

@@ -12,7 +12,7 @@ See [docs/DESIGN.md](./DESIGN.md) for the gateway design, money rules, and integ
 | **Hosted Checkout** | `services/checkout` | Node 20, Express 5, React 18, Vite 6.4.6 | Customer-facing hosted checkout BFF/UI (`/c/:token`) with strict CSP, no card-number inputs, sandbox UPI QR page, and status polling. |
 | **Payment Simulator** | `services/simulator` | Node 20, Express 5 | Synthetic bank authorization callbacks with configurable scenarios and delays. |
 | **LedgerGuard** (external) | `ghcr.io/yuvaraj-ui132/ledgerguard:v1.0.1` | Java 21, Spring Boot, PostgreSQL | Double-entry accounting, accounts, balanced journals, and two-step reversals. Consumed as a pinned image. |
-| **Hookmend** (external, optional) | `ghcr.io/yuvaraj-ui132/hookmend:v1.0.0` | Node 20, Express 5, MongoDB 7, Redis 7 | Receives outbox events, signs webhooks, and delivers them to merchants. Not started in Rays Compose; see [Rayspay](https://github.com/Yuvaraj-ui132/Rayspay). |
+| **Hookmend** (external, optional) | `hookmend v2.1.1` | Node 20, Express 5, MongoDB 7, Redis 7 | Receives outbox events, signs webhooks, and delivers them to merchants. Not started in Rays Compose; see [Rayspay](https://github.com/Yuvaraj-ui132/Rayspay). |
 
 ## Gateway Flow
 
@@ -27,7 +27,7 @@ flowchart LR
   Simulator -->|"HMAC POST /internal/processor-events"| Payments
   Payments -->|"HS256 JWT REST"| Ledger["LedgerGuard v1.0.1"]
   Ledger --> PG
-  Payments -.->|"optional OutboxRelay + HMAC"| Hookmend["hookmend v1.0.0 (in Rayspay)"]
+  Payments -.->|"optional OutboxRelay + HMAC"| Hookmend["hookmend v2.1.1 (in Rayspay)"]
 ```
 
 Without Hookmend, `OUTBOX_RELAY_ENABLED=false` keeps payment lifecycle events as `PENDING` rows in `outbox_events`.

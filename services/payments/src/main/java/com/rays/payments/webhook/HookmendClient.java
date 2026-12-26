@@ -2,6 +2,7 @@ package com.rays.payments.webhook;
 
 import com.rays.payments.common.ApiException;
 import com.rays.payments.common.PaymentsProperties;
+import com.rays.payments.common.SecretValidator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -48,7 +49,6 @@ public class HookmendClient {
     public static final String DELIVERY_HEADER = "x-gateway-delivery-id";
 
     private static final Logger log = LoggerFactory.getLogger(HookmendClient.class);
-    private static final String FORBIDDEN_DEFAULT = "change-me";
     private static final String HMAC_ALG = "HmacSHA256";
     private static final HexFormat HEX = HexFormat.of();
 
@@ -88,17 +88,8 @@ public class HookmendClient {
             int readTimeoutMs,
             ObjectMapper objectMapper,
             Clock clock) {
-        String trimmedAdmin = adminToken == null ? "" : adminToken.trim();
-        if (trimmedAdmin.isEmpty() || trimmedAdmin.length() < 24 || FORBIDDEN_DEFAULT.equalsIgnoreCase(trimmedAdmin)) {
-            throw new IllegalStateException(
-                    "Fail-closed security error: HOOKMEND_ADMIN_TOKEN must be >= 24 chars and not 'change-me'");
-        }
-        String trimmedIngest = ingestSecret == null ? "" : ingestSecret.trim();
-        byte[] ingestBytes = trimmedIngest.getBytes(StandardCharsets.UTF_8);
-        if (trimmedIngest.isEmpty() || ingestBytes.length < 32 || FORBIDDEN_DEFAULT.equalsIgnoreCase(trimmedIngest)) {
-            throw new IllegalStateException(
-                    "Fail-closed security error: HOOKMEND_INGEST_SECRET must be >= 32 bytes and not 'change-me'");
-        }
+        String trimmedAdmin = SecretValidator.requireStrongSecret("HOOKMEND_ADMIN_TOKEN", adminToken);
+        byte[] ingestBytes = SecretValidator.requireStrongSecretBytes("HOOKMEND_INGEST_SECRET", ingestSecret);
         this.baseUrl = (baseUrl == null ? "http://127.0.0.1:3000" : baseUrl.trim()).replaceAll("/+$", "");
         this.adminToken = trimmedAdmin;
         this.ingestSecretBytes = ingestBytes;
