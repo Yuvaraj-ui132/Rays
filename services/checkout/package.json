@@ -5,7 +5,7 @@
   "description": "Customer-facing hosted checkout page for Rays (TEST MODE ONLY, fake money).",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=24"
   },
   "scripts": {
     "dev": "vite",
