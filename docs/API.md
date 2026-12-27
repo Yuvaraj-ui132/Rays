@@ -207,6 +207,27 @@ Response (`200 OK`):
 }
 ```
 
+### Get Merchant Balance — `GET /v1/balances`
+
+Returns only the authenticated merchant's payable balance from LedgerGuard (never the shared global clearing or platform fee accounts).
+
+- **Required headers:** `Authorization: Bearer rk_test_xxx` (missing, malformed, unknown, revoked, or disabled keys return `401 UNAUTHORIZED`).
+- **Response (`200 OK`):**
+  ```json
+  {
+    "merchantPaise": 9800,
+    "currency": "INR",
+    "asOf": "2026-12-27T06:00:00.123456Z"
+  }
+  ```
+- **No ledger account yet:** If the merchant has never captured a payment (`ledger_account_id` is `NULL`), returns `200` with `merchantPaise: 0` without calling LedgerGuard.
+- **LedgerGuard unavailable:** Returns `503 PAYMENT_LEDGER_UNAVAILABLE` on upstream `5xx`, timeouts, or connection errors (and `502 PAYMENT_LEDGER_REJECTED` on upstream `4xx`). Never returns a fake `0`.
+
+```bash
+curl -sS http://127.0.0.1:8080/v1/balances \
+  -H "Authorization: Bearer rk_test_xxx"
+```
+
 ### Hosted Checkout Sessions — `/v1/checkout/sessions`
 
 Creates and reads hosted checkout sessions for the authenticated merchant. See [docs/CHECKOUT.md](./CHECKOUT.md) for the full customer flow and threat model.
