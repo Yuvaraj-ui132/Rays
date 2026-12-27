@@ -5,6 +5,16 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 > **TEST MODE ONLY — FAKE MONEY.** Never use Rays with real card numbers, real bank accounts, or real funds.
 
+## [0.3.3] - Unreleased
+
+### Added
+- **Merchant-scoped balance endpoint (`GET /v1/balances`):** Authenticated by merchant API key (`Authorization: Bearer rk_test_...`). Returns only `{ merchantPaise, currency, asOf }` for the calling merchant's payable account (never global clearing or fee accounts). Returns `0` without calling LedgerGuard when no ledger account exists yet, and fails with `503 PAYMENT_LEDGER_UNAVAILABLE` (or `502 PAYMENT_LEDGER_REJECTED` on `4xx`) instead of returning a fake `0`.
+
+## [0.3.2] - 2026-12-26
+
+### Changed
+- **Node.js 24 migration (`#13`):** Moved `services/checkout` and `services/simulator` Dockerfiles, CI workflows, and `package.json` `engines` from Node 20 (EOL) to pinned `node:24.24.0-alpine3.25@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f`, and stripped `npm`, `npx`, `corepack`, and `yarn` from runtime images.
+
 ## [0.3.1] - Unreleased
 
 ### Security
