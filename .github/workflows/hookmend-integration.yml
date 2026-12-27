@@ -1,4 +1,4 @@
-name: Hookmend v2.1.1 Integration
+name: Hookmend v2.1.2 Integration
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   hookmend-integration:
-    name: Hookmend v2.1.1 Integration
+    name: Hookmend v2.1.2 Integration
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -19,22 +19,22 @@ jobs:
       - name: Checkout Rays
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Checkout Hookmend v2.1.1
+      - name: Checkout Hookmend v2.1.2
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Yuvaraj-ui132/hookmend
-          ref: a2dc64e9be032fdb1e5d35847e9807607320454e # v2.1.1
+          ref: 35f7d38f2aaaf2718d547fc53722798bf5e15b75 # v2.1.2
           path: hookmend
 
       - name: Verify Hookmend checkout commit SHA
         run: |
-          EXPECTED_SHA="a2dc64e9be032fdb1e5d35847e9807607320454e"
+          EXPECTED_SHA="35f7d38f2aaaf2718d547fc53722798bf5e15b75"
           ACTUAL_SHA="$(git -C hookmend rev-parse HEAD)"
           if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
             echo "::error::Hookmend checkout SHA mismatch: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}"
             exit 1
           fi
-          echo "Verified Hookmend checkout at ${ACTUAL_SHA} (v2.1.1)."
+          echo "Verified Hookmend checkout at ${ACTUAL_SHA} (v2.1.2)."
 
       - name: Setup Node.js 20
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -77,7 +77,7 @@ jobs:
           echo "ADMIN_API_TOKEN=${HM_ADMIN_TOKEN}" >> "$GITHUB_ENV"
           echo "RAYSPAY_INGEST_SECRET=${HM_INGEST_SECRET}" >> "$GITHUB_ENV"
           echo "OUTGOING_SIGNING_SECRET=${HM_OUTGOING_SECRET}" >> "$GITHUB_ENV"
-          echo "WRONG_INGEST_SECRET_CI=${HM_WRONG_INGEST_SECRET}" >> "$GITHUB_ENV"
+          echo "WRONG_INGEST_CI_SECRET=${HM_WRONG_INGEST_SECRET}" >> "$GITHUB_ENV"
 
           # Mask every generated secret/token/password written by gen-dev-secrets.sh
           while IFS='=' read -r k v; do
@@ -108,7 +108,7 @@ jobs:
           export OUTGOING_SIGNING_SECRET="${OUTGOING_SIGNING_SECRET}"
           export ADMIN_API_TOKEN="${ADMIN_API_TOKEN}"
           export RAYSPAY_INGEST_SECRET="${RAYSPAY_INGEST_SECRET}"
-          export WRONG_INGEST_SECRET_CI="${WRONG_INGEST_SECRET_CI}"
+          export WRONG_INGEST_CI_SECRET="${WRONG_INGEST_CI_SECRET}"
 
           PORT=4001 node hookmend/packages/simulator/src/receiver.js > ci-logs/receiver.log 2>&1 &
           echo $! > ci-logs/receiver.pid
@@ -160,7 +160,7 @@ jobs:
           EOF
           docker compose --env-file .env -f infra/docker-compose.yml -f docker-compose.hookmend-ci.yml up -d --wait
 
-      - name: Run Hookmend v2.1.1 end-to-end integration script
+      - name: Run Hookmend v2.1.2 end-to-end integration script
         run: node scripts/e2e-hookmend.mjs
 
       - name: Collect and redact logs
@@ -193,7 +193,7 @@ jobs:
                 esac
               done < .env
             fi
-            for v in "$ADMIN_API_TOKEN" "$RAYSPAY_INGEST_SECRET" "$OUTGOING_SIGNING_SECRET" "$WRONG_INGEST_SECRET_CI"; do
+            for v in "$ADMIN_API_TOKEN" "$RAYSPAY_INGEST_SECRET" "$OUTGOING_SIGNING_SECRET" "$WRONG_INGEST_CI_SECRET"; do
               if [ -n "$v" ]; then
                 redact_literal "$f" "$v"
               fi
@@ -219,7 +219,7 @@ jobs:
                 esac
               done < .env
             fi
-            for name in ADMIN_API_TOKEN RAYSPAY_INGEST_SECRET OUTGOING_SIGNING_SECRET WRONG_INGEST_SECRET_CI; do
+            for name in ADMIN_API_TOKEN RAYSPAY_INGEST_SECRET OUTGOING_SIGNING_SECRET WRONG_INGEST_CI_SECRET; do
               v="${!name}"
               if [ -n "$v" ] && grep -Fq -- "$v" "$f"; then
                 echo "::error::Unredacted secret detected for env ${name} in ${f}"
