@@ -533,7 +533,7 @@ async function main() {
     );
     console.log("PASS: negative ingest checks (dedup 200, tampered 401, changed deliveryId 401, -301s/+301s 401, dotted deliveryId 400 EVENT_ID_INVALID)");
 
-    // 4a. Real Hookmend 401 path (source uses WRONG_INGEST_SECRET_CI so REAL Hookmend rejects Rays' signature)
+    // 4a. Real Hookmend 401 path (source uses WRONG_INGEST_CI_SECRET so REAL Hookmend rejects Rays' signature)
     const real401Slug = "m-ci-real-401";
     const realSrcRes = await httpJson(`${HOOKMEND_URL}/api/sources`, {
       method: "POST",
@@ -542,7 +542,7 @@ async function main() {
         slug: real401Slug,
         name: "CI Real 401 Source",
         adapter: "generic-hmac",
-        secretEnvVar: "WRONG_INGEST_SECRET_CI",
+        secretEnvVar: "WRONG_INGEST_CI_SECRET",
         downstreamUrl: `${RECEIVER_URL}/receive`
       })
     });
