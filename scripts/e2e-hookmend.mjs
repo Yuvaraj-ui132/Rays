@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
@@ -249,8 +249,57 @@ async function fetchHookmendEvents(sourceSlug) {
   return Array.isArray(json?.items) ? json.items : [];
 }
 
+function startVerifyingReceiver() {
+  let expectedSecret = null;
+  const stats = {};
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method !== "POST" || req.url !== "/receive") {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "NOT_FOUND" }));
+        return;
+      }
+      const ts = req.headers["x-hookmend-timestamp"];
+      const evId = req.headers["x-hookmend-event-id"];
+      const sig = req.headers["x-hookmend-signature"];
+      if (!expectedSecret || typeof ts !== "string" || typeof evId !== "string" || typeof sig !== "string") {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "SIGNATURE_INVALID" }));
+        return;
+      }
+      const rawBuf = Buffer.concat(chunks);
+      const expected = signHookmend(expectedSecret, ts, evId, rawBuf);
+      const a = Buffer.from(sig);
+      const b = Buffer.from(expected);
+      if (a.length !== b.length || !timingSafeEqual(a, b)) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "SIGNATURE_INVALID" }));
+        return;
+      }
+      stats[evId] = (stats[evId] || 0) + 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  return new Promise((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolveListen({
+        url: `http://127.0.0.1:${addr.port}`,
+        setSecret: (s) => { expectedSecret = s; },
+        getStats: () => stats,
+        close: () => new Promise((r) => server.close(r))
+      });
+    });
+  });
+}
+
 async function main() {
   const proxy = await startProxy();
+  const verifyingReceiver = await startVerifyingReceiver();
   console.log(`PASS: proxy listening on 0.0.0.0:${PROXY_PORT} -> ${HOOKMEND_URL}`);
 
   try {
@@ -266,7 +315,7 @@ async function main() {
         Authorization: `Bearer ${m.apiKey}`,
         "Idempotency-Key": regIdemKey
       },
-      body: JSON.stringify({ url: `${RECEIVER_URL}/receive` })
+      body: JSON.stringify({ url: `${verifyingReceiver.url}/receive` })
     });
     assert.equal(reg.status, 201, `register webhook endpoint expected 201 got ${reg.status}`);
     assert.equal(reg.json.hookmendSlug, slug);
@@ -280,7 +329,7 @@ async function main() {
         Authorization: `Bearer ${m.apiKey}`,
         "Idempotency-Key": regIdemKey
       },
-      body: JSON.stringify({ url: `${RECEIVER_URL}/receive` })
+      body: JSON.stringify({ url: `${verifyingReceiver.url}/receive` })
     });
     assert.equal(replay.status, 201);
     assert.equal("outgoingSecret" in replay.json, false, "replay must not include outgoingSecret");
@@ -292,6 +341,7 @@ async function main() {
     assert.equal(rot.status, 200, `rotate-secret expected 200 got ${rot.status}`);
     assert.equal(typeof rot.json.outgoingSecret, "string");
     assert.notEqual(rot.json.outgoingSecret, reg.json.outgoingSecret, "rotated secret must differ");
+    verifyingReceiver.setSecret(rot.json.outgoingSecret);
     console.log("PASS: registered merchant webhook endpoint, verified one-time secret + replay omission + rotate-secret");
 
     // 2. Payment lifecycle: create -> confirm(success) -> capture -> refund
@@ -370,17 +420,16 @@ async function main() {
     const seenEventIds = new Set(events.map((e) => e.eventId));
     assert.equal(seenEventIds.size, 6, "duplicate eventId stored in Hookmend");
 
-    // Verify receiver saw each delivery id exactly once
-    const statsRes = await httpJson(`${RECEIVER_URL}/__stats`);
-    assert.equal(statsRes.status, 200);
+    // Verify receiver saw each delivery id exactly once, signed with the rotated per-merchant secret
+    const verifiedStats = verifyingReceiver.getStats();
     for (const ev of events) {
       assert.equal(
-        statsRes.json.stats[ev.eventId],
+        verifiedStats[ev.eventId],
         1,
-        `receiver count for ${ev.eventId} expected 1 got ${statsRes.json.stats[ev.eventId]}`
+        `verifyingReceiver count for ${ev.eventId} expected 1 got ${verifiedStats[ev.eventId]}`
       );
     }
-    console.log("PASS: all 5 event types (6 events) delivered exactly once via Hookmend v2.0.0");
+    console.log("PASS: all 5 event types (6 events) delivered once and verified with rotated per-merchant secret");
 
     // 2b. Explicitly validate all 5 real serialized outbox payloads against provisioned draft-07 schemas using Ajv
     const reqFromHookmend = createRequire(resolve("hookmend/package.json"));
@@ -615,6 +664,7 @@ async function main() {
     assert.ok(proxy.getCounts().force503Count >= 3, "expected at least 3 calls to 503 stub");
     console.log(`PASS: outbox 503 retried (${row503.retryCount} retries) then PUBLISHED`);
   } finally {
+    await verifyingReceiver.close();
     await proxy.close();
   }
 }
