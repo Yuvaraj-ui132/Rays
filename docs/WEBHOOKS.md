@@ -163,7 +163,7 @@ boolean verify(String secret, String tsMs, String eventId, byte[] rawBody, Strin
 ## 6. Sandbox Limits
 
 > **WARNING — LOCAL DEMO ONLY.**
-> - **One shared outgoing signing secret:** Global `OUTGOING_SIGNING_SECRET` is used by default (per-merchant outgoing secrets are supported optionally via `OUTGOING_SECRETS_KEY` in Hookmend `v2.0.0+`, not yet wired in Rays).
+> - **Per-merchant outgoing signing secrets (required):** Rays sends `generateOutgoingSecret: true` when creating each new Hookmend source and exposes `POST /v1/webhook-endpoints/{id}/rotate-secret`. Hookmend **must** be configured with `OUTGOING_SECRETS_KEY` (32 bytes, base64-encoded), or webhook registration fails with `503 WEBHOOK_GATEWAY_UNAVAILABLE`. Rotation replaces the secret immediately with no overlap window.
 > - **One shared ingest secret env var:** All merchant sources share `RAYSPAY_INGEST_SECRET` (documented design trade-off; rotate with Hookmend `v2.1.0+` overlap rotation below; per-merchant ingest secrets remain on the roadmap).
 > - **`ALLOW_PRIVATE_DOWNSTREAM=true` and `PAYMENTS_ALLOW_INSECURE_WEBHOOKS=true`** are enabled **only** in local/CI isolated demo stacks so hookmend can deliver to `http://merchant-receiver:4001` or the simulator receiver. **Never enable either setting on a public deployment.**
 

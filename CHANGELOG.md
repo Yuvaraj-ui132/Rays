@@ -5,13 +5,16 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 > **TEST MODE ONLY — FAKE MONEY.** Never use Rays with real card numbers, real bank accounts, or real funds.
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-12-28
+
+### Breaking Changes
+- **Hookmend now requires `OUTGOING_SECRETS_KEY`:** `POST /v1/webhook-endpoints` sends `generateOutgoingSecret: true` when creating a Hookmend source. If Hookmend does not have a valid 32-byte base64 `OUTGOING_SECRETS_KEY` configured, webhook registration fails with `503 WEBHOOK_GATEWAY_UNAVAILABLE`.
 
 ### Added
-- **Per-merchant outgoing webhook secrets:** `POST /v1/webhook-endpoints` sends `generateOutgoingSecret: true` when creating a Hookmend source (requires `OUTGOING_SECRETS_KEY` on Hookmend) and returns `outgoingSecret` once. The secret is never stored in the Rays database (including saved idempotency responses), never logged, and omitted on idempotent replays or the existing-source `409` path.
+- **Per-merchant outgoing webhook secrets:** `POST /v1/webhook-endpoints` sends `generateOutgoingSecret: true` when creating a Hookmend source and returns `outgoingSecret` once. The secret is never stored in the Rays database (including saved idempotency responses), never logged, and omitted on idempotent replays or the existing-source `409` path.
 - **Webhook secret rotation (`POST /v1/webhook-endpoints/{id}/rotate-secret`):** Scoped to the calling merchant, calls Hookmend's `POST /api/sources/{slug}/outgoing-secret/rotate` outside any database transaction, and returns the new secret once (`404` missing/other merchant, `409` inactive, `503` Hookmend failure).
 
-## [0.3.3] - Unreleased
+## [0.3.3] - 2026-12-27
 
 ### Added
 - **Merchant-scoped balance endpoint (`GET /v1/balances`):** Authenticated by merchant API key (`Authorization: Bearer rk_test_...`). Returns only `{ merchantPaise, currency, asOf }` for the calling merchant's payable account (never global clearing or fee accounts). Returns `0` without calling LedgerGuard when no ledger account exists yet, and fails with `503 PAYMENT_LEDGER_UNAVAILABLE` (or `502 PAYMENT_LEDGER_REJECTED` on `4xx`) instead of returning a fake `0`.
