@@ -80,6 +80,8 @@ class WebhookAndOutboxIT {
     private static final List<IngestCall> INGEST_CALLS = Collections.synchronizedList(new ArrayList<>());
     private static final AtomicInteger ADMIN_CALL_COUNT = new AtomicInteger(0);
     private static final AtomicInteger STUB_ADMIN_STATUS = new AtomicInteger(0);
+    private static final AtomicInteger STUB_ROTATE_STATUS = new AtomicInteger(0);
+    private static volatile Runnable STUB_ON_ROTATE = null;
     private static final AtomicInteger STUB_SCHEMA_STATUS = new AtomicInteger(0);
     private static volatile String STUB_SCHEMA_FAIL_EVENT_TYPE = null;
     private static final AtomicInteger STUB_INGEST_STATUS = new AtomicInteger(200);
@@ -119,6 +121,8 @@ class WebhookAndOutboxIT {
         SEEN_DELIVERIES.clear();
         ADMIN_CALL_COUNT.set(0);
         STUB_ADMIN_STATUS.set(0);
+        STUB_ROTATE_STATUS.set(0);
+        STUB_ON_ROTATE = null;
         STUB_SCHEMA_STATUS.set(0);
         STUB_SCHEMA_FAIL_EVENT_TYPE = null;
         STUB_INGEST_STATUS.set(200);
@@ -145,6 +149,7 @@ class WebhookAndOutboxIT {
             JsonNode body = STUB_MAPPER.readTree(raw);
             String slug = body.get("slug").asString();
             String url = body.get("downstreamUrl").asString();
+            boolean generateOutgoingSecret = body.path("generateOutgoingSecret").asBoolean(false);
             if (SOURCES_BY_SLUG.containsKey(slug)) {
                 sendJson(ex, 409, Map.of("error", "SLUG_EXISTS"));
                 return;
@@ -152,7 +157,38 @@ class WebhookAndOutboxIT {
             String id = UUID.randomUUID().toString().replace("-", "").substring(0, 24);
             SOURCES_BY_SLUG.put(slug, id);
             SOURCE_URLS_BY_ID.put(id, url);
-            sendJson(ex, 201, Map.of("_id", id, "slug", slug, "downstreamUrl", url, "active", true));
+            Map<String, Object> resp = new HashMap<>();
+            resp.put("_id", id);
+            resp.put("slug", slug);
+            resp.put("downstreamUrl", url);
+            resp.put("active", true);
+            resp.put("hasOutgoingSecret", generateOutgoingSecret);
+            if (generateOutgoingSecret) {
+                resp.put("outgoingSecret", "stub-initial-secret-" + UUID.randomUUID());
+            }
+            sendJson(ex, 201, resp);
+            return;
+        }
+        if ("POST".equals(method) && path.startsWith("/api/sources/") && path.endsWith("/outgoing-secret/rotate")) {
+            Runnable hook = STUB_ON_ROTATE;
+            if (hook != null) {
+                hook.run();
+            }
+            int forcedRotate = STUB_ROTATE_STATUS.get();
+            if (forcedRotate != 0) {
+                sendJson(ex, forcedRotate, Map.of("error", "ROTATE_ERR"));
+                return;
+            }
+            String slug = path.substring("/api/sources/".length(), path.length() - "/outgoing-secret/rotate".length());
+            if (!SOURCES_BY_SLUG.containsKey(slug)) {
+                sendJson(ex, 404, Map.of("error", "NOT_FOUND"));
+                return;
+            }
+            sendJson(ex, 200, Map.of(
+                    "slug", slug,
+                    "hasOutgoingSecret", true,
+                    "outgoingSecret", "stub-rotated-secret-" + UUID.randomUUID()
+            ));
             return;
         }
         if ("GET".equals(method) && "/api/sources".equals(path)) {
@@ -647,5 +683,112 @@ class WebhookAndOutboxIT {
                 Integer.class);
         assertThat(auditCount).isGreaterThanOrEqualTo(1);
         STUB_SCHEMA_FAIL_EVENT_TYPE = null;
+    }
+
+    @Test
+    void perMerchantSecretReturnedOnceNeverStoredOrLoggedAndRotationIsScopedAndNonTransactional(CapturedOutput output)
+            throws Exception {
+        MerchantCreds mA = bootstrapMerchant();
+        MerchantCreds mB = bootstrapMerchant();
+        String idemKey = "sec-reg-" + UUID.randomUUID();
+
+        // 1. First registration returns outgoingSecret once
+        MvcResult firstRes = mockMvc.perform(post("/v1/webhook-endpoints")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + mA.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, idemKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://example.com/merchant-a\"}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        JsonNode firstJson = objectMapper.readTree(firstRes.getResponse().getContentAsString());
+        String epA = firstJson.get("id").asString();
+        String initialSecret = firstJson.get("outgoingSecret").asString();
+        assertThat(initialSecret).startsWith("stub-initial-secret-");
+
+        // 2. Replay with same Idempotency-Key returns NO outgoingSecret
+        MvcResult replayRes = mockMvc.perform(post("/v1/webhook-endpoints")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + mA.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, idemKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://example.com/merchant-a\"}"))
+                .andExpect(status().isCreated())
+                .andExpect(header().string(PaymentController.IDEMPOTENT_REPLAYED_HEADER, "true"))
+                .andReturn();
+        assertThat(replayRes.getResponse().getContentAsString()).doesNotContain("outgoingSecret").doesNotContain(initialSecret);
+
+        // 3. List endpoint returns NO outgoingSecret
+        MvcResult listRes = mockMvc.perform(get("/v1/webhook-endpoints")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + mA.apiKey()))
+                .andExpect(status().isOk())
+                .andReturn();
+        assertThat(listRes.getResponse().getContentAsString()).doesNotContain("outgoingSecret").doesNotContain(initialSecret);
+
+        // 4. Re-registering when Hookmend already has the source (409 path) returns NO secret
+        MvcResult reRegRes = mockMvc.perform(post("/v1/webhook-endpoints")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + mA.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, "sec-rereg-" + UUID.randomUUID())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://example.com/merchant-a-v2\"}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        JsonNode reRegJson = objectMapper.readTree(reRegRes.getResponse().getContentAsString());
+        String epA2 = reRegJson.get("id").asString();
+        assertThat(reRegRes.getResponse().getContentAsString()).doesNotContain("outgoingSecret");
+
+        // 5. Rotating an inactive endpoint returns 409
+        mockMvc.perform(post("/v1/webhook-endpoints/" + epA + "/rotate-secret")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + mA.apiKey()))
+                .andExpect(status().isConflict());
+
+        // 6. Merchant B cannot rotate Merchant A's endpoint (404)
+        mockMvc.perform(post("/v1/webhook-endpoints/" + epA2 + "/rotate-secret")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + mB.apiKey()))
+                .andExpect(status().isNotFound());
+
+        // 7. Rotate active endpoint outside any open DB transaction (check pg_stat_activity)
+        AtomicInteger idleInTxDuringRotate = new AtomicInteger(-1);
+        STUB_ON_ROTATE = () -> {
+            Integer count = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction'",
+                    Integer.class);
+            idleInTxDuringRotate.set(count == null ? -1 : count);
+        };
+        MvcResult rotRes = mockMvc.perform(post("/v1/webhook-endpoints/" + epA2 + "/rotate-secret")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + mA.apiKey()))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode rotJson = objectMapper.readTree(rotRes.getResponse().getContentAsString());
+        String rotatedSecret = rotJson.get("outgoingSecret").asString();
+        assertThat(rotatedSecret).startsWith("stub-rotated-secret-").isNotEqualTo(initialSecret);
+        assertThat(rotJson.get("id").asString()).isEqualTo(epA2);
+        assertThat(rotJson.get("hookmendSlug").asString()).isEqualTo("m-" + mA.id());
+        assertThat(idleInTxDuringRotate.get()).isZero();
+
+        // 8. Hookmend failure during rotate returns 503
+        STUB_ROTATE_STATUS.set(500);
+        mockMvc.perform(post("/v1/webhook-endpoints/" + epA2 + "/rotate-secret")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + mA.apiKey()))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("WEBHOOK_GATEWAY_UNAVAILABLE"));
+        STUB_ROTATE_STATUS.set(0);
+
+        // 9. Neither secret appears anywhere in database tables or captured logs
+        Integer idemHits = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM idempotency_keys WHERE response_body::text LIKE ? OR response_body::text LIKE ?",
+                Integer.class, "%" + initialSecret + "%", "%" + rotatedSecret + "%");
+        assertThat(idemHits).isZero();
+        Integer epHits = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM webhook_endpoints WHERE url LIKE ? OR url LIKE ? OR COALESCE(schema_last_error, '') LIKE ? OR COALESCE(schema_last_error, '') LIKE ?",
+                Integer.class,
+                "%" + initialSecret + "%", "%" + rotatedSecret + "%",
+                "%" + initialSecret + "%", "%" + rotatedSecret + "%");
+        assertThat(epHits).isZero();
+        Integer outboxHits = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM outbox_events WHERE payload::text LIKE ? OR payload::text LIKE ?",
+                Integer.class, "%" + initialSecret + "%", "%" + rotatedSecret + "%");
+        assertThat(outboxHits).isZero();
+        assertThat(output.getAll())
+                .doesNotContain(initialSecret)
+                .doesNotContain(rotatedSecret);
     }
 }

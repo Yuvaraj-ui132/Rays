@@ -5,6 +5,12 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 > **TEST MODE ONLY — FAKE MONEY.** Never use Rays with real card numbers, real bank accounts, or real funds.
 
+## [0.4.0] - Unreleased
+
+### Added
+- **Per-merchant outgoing webhook secrets:** `POST /v1/webhook-endpoints` sends `generateOutgoingSecret: true` when creating a Hookmend source (requires `OUTGOING_SECRETS_KEY` on Hookmend) and returns `outgoingSecret` once. The secret is never stored in the Rays database (including saved idempotency responses), never logged, and omitted on idempotent replays or the existing-source `409` path.
+- **Webhook secret rotation (`POST /v1/webhook-endpoints/{id}/rotate-secret`):** Scoped to the calling merchant, calls Hookmend's `POST /api/sources/{slug}/outgoing-secret/rotate` outside any database transaction, and returns the new secret once (`404` missing/other merchant, `409` inactive, `503` Hookmend failure).
+
 ## [0.3.3] - Unreleased
 
 ### Added

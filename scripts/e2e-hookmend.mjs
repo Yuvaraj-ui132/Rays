@@ -258,18 +258,41 @@ async function main() {
     const m = await createMerchant(`HM E2E ${randomUUID()}`);
     const slug = `m-${m.merchantId}`;
 
+    const regIdemKey = `hm-ep-${randomUUID()}`;
     const reg = await httpJson(`${PAYMENTS_URL}/v1/webhook-endpoints`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${m.apiKey}`,
-        "Idempotency-Key": `hm-ep-${randomUUID()}`
+        "Idempotency-Key": regIdemKey
       },
       body: JSON.stringify({ url: `${RECEIVER_URL}/receive` })
     });
     assert.equal(reg.status, 201, `register webhook endpoint expected 201 got ${reg.status}`);
     assert.equal(reg.json.hookmendSlug, slug);
-    console.log("PASS: registered merchant webhook endpoint and provisioned source + schemas");
+    assert.equal(typeof reg.json.outgoingSecret, "string", "expected one-time outgoingSecret on first registration");
+    assert.ok(reg.json.outgoingSecret.length >= 32, "expected strong outgoingSecret");
+
+    const replay = await httpJson(`${PAYMENTS_URL}/v1/webhook-endpoints`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${m.apiKey}`,
+        "Idempotency-Key": regIdemKey
+      },
+      body: JSON.stringify({ url: `${RECEIVER_URL}/receive` })
+    });
+    assert.equal(replay.status, 201);
+    assert.equal("outgoingSecret" in replay.json, false, "replay must not include outgoingSecret");
+
+    const rot = await httpJson(`${PAYMENTS_URL}/v1/webhook-endpoints/${reg.json.id}/rotate-secret`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${m.apiKey}` }
+    });
+    assert.equal(rot.status, 200, `rotate-secret expected 200 got ${rot.status}`);
+    assert.equal(typeof rot.json.outgoingSecret, "string");
+    assert.notEqual(rot.json.outgoingSecret, reg.json.outgoingSecret, "rotated secret must differ");
+    console.log("PASS: registered merchant webhook endpoint, verified one-time secret + replay omission + rotate-secret");
 
     // 2. Payment lifecycle: create -> confirm(success) -> capture -> refund
     const p1 = await createPayment(m.apiKey, 10_000);

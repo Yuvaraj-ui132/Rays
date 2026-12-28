@@ -104,6 +104,14 @@ public class WebhookEndpointController {
         return Map.of("data", service.listEndpoints(merchantId));
     }
 
+    @PostMapping(value = "/{id}/rotate-secret", produces = MediaType.APPLICATION_JSON_VALUE)
+    public WebhookEndpointService.RotateSecretResponse rotateSecret(
+            @PathVariable UUID id,
+            HttpServletRequest request) {
+        UUID merchantId = requireMerchantId(request);
+        return service.rotateSecret(merchantId, id);
+    }
+
     @DeleteMapping(value = "/{id}", produces = MediaType.APPLICATION_JSON_VALUE)
     public Map<String, Object> deleteEndpoint(@PathVariable UUID id, HttpServletRequest request) {
         UUID merchantId = requireMerchantId(request);

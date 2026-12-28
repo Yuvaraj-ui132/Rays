@@ -50,10 +50,12 @@ jobs:
           HM_ADMIN_TOKEN="$(openssl rand -hex 32)"
           HM_INGEST_SECRET="$(openssl rand -hex 32)"
           HM_OUTGOING_SECRET="$(openssl rand -hex 32)"
+          HM_OUTGOING_SECRETS_KEY="$(openssl rand -base64 32)"
           HM_WRONG_INGEST_SECRET="$(openssl rand -hex 32)"
           echo "::add-mask::${HM_ADMIN_TOKEN}"
           echo "::add-mask::${HM_INGEST_SECRET}"
           echo "::add-mask::${HM_OUTGOING_SECRET}"
+          echo "::add-mask::${HM_OUTGOING_SECRETS_KEY}"
           echo "::add-mask::${HM_WRONG_INGEST_SECRET}"
 
           bash scripts/gen-dev-secrets.sh
@@ -77,6 +79,7 @@ jobs:
           echo "ADMIN_API_TOKEN=${HM_ADMIN_TOKEN}" >> "$GITHUB_ENV"
           echo "RAYSPAY_INGEST_SECRET=${HM_INGEST_SECRET}" >> "$GITHUB_ENV"
           echo "OUTGOING_SIGNING_SECRET=${HM_OUTGOING_SECRET}" >> "$GITHUB_ENV"
+          echo "OUTGOING_SECRETS_KEY=${HM_OUTGOING_SECRETS_KEY}" >> "$GITHUB_ENV"
           echo "WRONG_INGEST_CI_SECRET=${HM_WRONG_INGEST_SECRET}" >> "$GITHUB_ENV"
 
           # Mask every generated secret/token/password written by gen-dev-secrets.sh
@@ -106,6 +109,7 @@ jobs:
           export PROCESS_EVENT_BACKOFF_BASE_MS=200
           export PROCESS_EVENT_BACKOFF_MAX_MS=1000
           export OUTGOING_SIGNING_SECRET="${OUTGOING_SIGNING_SECRET}"
+          export OUTGOING_SECRETS_KEY="${OUTGOING_SECRETS_KEY}"
           export ADMIN_API_TOKEN="${ADMIN_API_TOKEN}"
           export RAYSPAY_INGEST_SECRET="${RAYSPAY_INGEST_SECRET}"
           export WRONG_INGEST_CI_SECRET="${WRONG_INGEST_CI_SECRET}"
@@ -193,7 +197,7 @@ jobs:
                 esac
               done < .env
             fi
-            for v in "$ADMIN_API_TOKEN" "$RAYSPAY_INGEST_SECRET" "$OUTGOING_SIGNING_SECRET" "$WRONG_INGEST_CI_SECRET"; do
+            for v in "$ADMIN_API_TOKEN" "$RAYSPAY_INGEST_SECRET" "$OUTGOING_SIGNING_SECRET" "$OUTGOING_SECRETS_KEY" "$WRONG_INGEST_CI_SECRET"; do
               if [ -n "$v" ]; then
                 redact_literal "$f" "$v"
               fi
@@ -219,7 +223,7 @@ jobs:
                 esac
               done < .env
             fi
-            for name in ADMIN_API_TOKEN RAYSPAY_INGEST_SECRET OUTGOING_SIGNING_SECRET WRONG_INGEST_CI_SECRET; do
+            for name in ADMIN_API_TOKEN RAYSPAY_INGEST_SECRET OUTGOING_SIGNING_SECRET OUTGOING_SECRETS_KEY WRONG_INGEST_CI_SECRET; do
               v="${!name}"
               if [ -n "$v" ] && grep -Fq -- "$v" "$f"; then
                 echo "::error::Unredacted secret detected for env ${name} in ${f}"
