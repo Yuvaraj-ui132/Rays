@@ -129,7 +129,7 @@ public class WebhookEndpointService {
 
         // Provision schemas strictly outside any database transaction.
         ProvisionOutcome provisioned = provisionAndRecordSchemas(saved.endpointId(), saved.source().id());
-        WebhookEndpointResponse finalResponse = new WebhookEndpointResponse(
+        WebhookEndpointResponse storedResponse = new WebhookEndpointResponse(
                 saved.endpointId(),
                 validatedUrl,
                 true,
@@ -139,9 +139,70 @@ public class WebhookEndpointService {
                 now,
                 now
         );
-        String finalJson = objectMapper.writeValueAsString(finalResponse);
-        idempotencyHelper.storeResponse(saved.idempotencyKeyRowId(), HttpStatus.CREATED.value(), finalJson);
-        return new RegistrationResult(HttpStatus.CREATED.value(), finalJson, false);
+        // Never persist outgoingSecret in idempotency_keys; replays must not return the secret.
+        String storedJson = objectMapper.writeValueAsString(storedResponse);
+        idempotencyHelper.storeResponse(saved.idempotencyKeyRowId(), HttpStatus.CREATED.value(), storedJson);
+
+        String outgoingSecret = saved.source().outgoingSecret();
+        if (outgoingSecret != null && !outgoingSecret.isBlank()) {
+            WebhookEndpointCreatedResponse createdResponse = new WebhookEndpointCreatedResponse(
+                    saved.endpointId(),
+                    validatedUrl,
+                    true,
+                    saved.source().slug(),
+                    provisioned.schemaStatus(),
+                    provisioned.schemaLastError(),
+                    now,
+                    now,
+                    outgoingSecret
+            );
+            return new RegistrationResult(
+                    HttpStatus.CREATED.value(),
+                    objectMapper.writeValueAsString(createdResponse),
+                    false
+            );
+        }
+        return new RegistrationResult(HttpStatus.CREATED.value(), storedJson, false);
+    }
+
+    /**
+     * Rotates the outgoing signing secret for an active merchant-owned webhook endpoint.
+     * Intentionally NOT {@code @Transactional} so no database connection or transaction is
+     * held open while calling Hookmend. Never persists or logs the returned secret.
+     */
+    public RotateSecretResponse rotateSecret(UUID merchantId, UUID endpointId) {
+        List<RotateEndpointRow> rows = jdbcTemplate.query(
+                """
+                SELECT id, hookmend_slug, active
+                FROM webhook_endpoints
+                WHERE id = ? AND merchant_id = ?
+                """,
+                (rs, rowNum) -> new RotateEndpointRow(
+                        rs.getObject("id", UUID.class),
+                        rs.getString("hookmend_slug"),
+                        rs.getBoolean("active")
+                ),
+                endpointId,
+                merchantId
+        );
+        if (rows.isEmpty()) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "NOT_FOUND", "Webhook endpoint not found");
+        }
+        RotateEndpointRow row = rows.getFirst();
+        if (!row.active()) {
+            throw new ApiException(HttpStatus.CONFLICT, "ENDPOINT_INACTIVE",
+                    "Cannot rotate secret for an inactive webhook endpoint");
+        }
+
+        String outgoingSecret = hookmendClient.rotateOutgoingSecret(row.hookmendSlug());
+        Instant rotatedAt = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
+        jdbcTemplate.update(
+                "UPDATE webhook_endpoints SET updated_at = ? WHERE id = ? AND merchant_id = ?",
+                Timestamp.from(rotatedAt),
+                endpointId,
+                merchantId
+        );
+        return new RotateSecretResponse(endpointId, row.hookmendSlug(), outgoingSecret, rotatedAt);
     }
 
     @Transactional(readOnly = true)
@@ -273,6 +334,9 @@ public class WebhookEndpointService {
     private record EndpointRow(UUID id, String hookmendSourceId, boolean active) {
     }
 
+    private record RotateEndpointRow(UUID id, String hookmendSlug, boolean active) {
+    }
+
     public record BackfillResult(int sourcesProcessed, int created, int alreadyExists, int failed) {
     }
 
@@ -285,6 +349,27 @@ public class WebhookEndpointService {
             String schemaLastError,
             Instant createdAt,
             Instant updatedAt
+    ) {
+    }
+
+    public record WebhookEndpointCreatedResponse(
+            UUID id,
+            String url,
+            boolean active,
+            String hookmendSlug,
+            String schemaStatus,
+            String schemaLastError,
+            Instant createdAt,
+            Instant updatedAt,
+            String outgoingSecret
+    ) {
+    }
+
+    public record RotateSecretResponse(
+            UUID id,
+            String hookmendSlug,
+            String outgoingSecret,
+            Instant rotatedAt
     ) {
     }
 

@@ -65,14 +65,17 @@ class HookmendClientTest {
         assertThat(HookmendClient.encodePathSegment("space here")).isEqualTo("space%20here");
 
         List<String> capturedRawUris = new ArrayList<>();
+        List<String> capturedPostBodies = new ArrayList<>();
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", ex -> {
             capturedRawUris.add(ex.getRequestURI().toString());
             String path = ex.getRequestURI().getRawPath();
             String method = ex.getRequestMethod();
+            byte[] reqBytes = ex.getRequestBody().readAllBytes();
             byte[] resp;
             int status;
             if ("POST".equals(method) && "/api/sources".equals(path)) {
+                capturedPostBodies.add(new String(reqBytes, StandardCharsets.UTF_8));
                 status = 409;
                 resp = "{\"error\":\"SLUG_EXISTS\"}".getBytes(StandardCharsets.UTF_8);
             } else if ("GET".equals(method) && "/api/sources".equals(path)) {
@@ -107,7 +110,10 @@ class HookmendClientTest {
                     Clock.systemUTC()
             );
             UUID merchantId = UUID.fromString("11111111-2222-4333-8444-555555555555");
-            client.upsertMerchantSource(merchantId, "https://merchant.example/webhook");
+            HookmendClient.HookmendSource src = client.upsertMerchantSource(merchantId, "https://merchant.example/webhook");
+            assertThat(src.outgoingSecret()).isNull();
+            assertThat(capturedPostBodies).hasSize(1);
+            assertThat(capturedPostBodies.getFirst()).contains("\"generateOutgoingSecret\":true");
             client.deactivateSource("src/a?b#c%d");
 
             assertThat(capturedRawUris).anyMatch(u -> u.equals("/api/sources/src%2Fa%3Fb%23c%25d"));
@@ -303,6 +309,61 @@ class HookmendClientTest {
             assertThat(rTimeout.retryable()).isTrue();
             assertThat(rTimeout.status()).isZero();
             assertThat(rTimeout.errorCode()).isEqualTo("timeout");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void rotateOutgoingSecretReturnsSecretAndMapsFailuresTo503() throws Exception {
+        AtomicInteger statusToReturn = new AtomicInteger(200);
+        String rotated = "rotated-secret-value-0123456789abcdef012345";
+        List<String> capturedPaths = new ArrayList<>();
+        AtomicInteger sendEmptySecret = new AtomicInteger(0);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/sources/", ex -> {
+            capturedPaths.add(ex.getRequestMethod() + " " + ex.getRequestURI().toString());
+            int st = statusToReturn.get();
+            String body = st == 200
+                    ? (sendEmptySecret.get() == 1
+                        ? "{\"slug\":\"m-1\",\"hasOutgoingSecret\":true,\"outgoingSecret\":\"\"}"
+                        : "{\"slug\":\"m-1\",\"hasOutgoingSecret\":true,\"outgoingSecret\":\"" + rotated + "\"}")
+                    : "{\"error\":\"UPSTREAM_FAIL\"}";
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(st, bytes.length);
+            ex.getResponseBody().write(bytes);
+            ex.close();
+        });
+        server.start();
+        try {
+            HookmendClient client = new HookmendClient(
+                    "http://127.0.0.1:" + server.getAddress().getPort(),
+                    "synthetic-admin-token-0123456789",
+                    VECTOR_SECRET,
+                    "RAYSPAY_INGEST_SECRET",
+                    1000,
+                    1000,
+                    new ObjectMapper(),
+                    Clock.systemUTC()
+            );
+
+            assertThat(client.rotateOutgoingSecret("m-1")).isEqualTo(rotated);
+            assertThat(capturedPaths.getFirst()).isEqualTo("POST /api/sources/m-1/outgoing-secret/rotate");
+
+            statusToReturn.set(500);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.rotateOutgoingSecret("m-1"))
+                    .isInstanceOf(com.rays.payments.common.ApiException.class)
+                    .extracting("status")
+                    .isEqualTo(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE);
+
+            statusToReturn.set(200);
+            sendEmptySecret.set(1);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.rotateOutgoingSecret("m-1"))
+                    .isInstanceOf(com.rays.payments.common.ApiException.class)
+                    .extracting("status")
+                    .isEqualTo(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE);
         } finally {
             server.stop(0);
         }

@@ -122,10 +122,11 @@ public class HookmendClient {
         createBody.put("adapter", "generic-hmac");
         createBody.put("secretEnvVar", sourceSecretEnvVar);
         createBody.put("downstreamUrl", downstreamUrl);
+        createBody.put("generateOutgoingSecret", true);
 
         HttpResponse<String> createResp = sendAdmin("POST", "/api/sources", objectMapper.writeValueAsString(createBody));
         if (createResp.statusCode() == 201) {
-            return parseSource(createResp.body(), slug);
+            return parseSource(createResp.body(), slug, true);
         }
         if (createResp.statusCode() == 409) {
             String existingId = findSourceIdBySlug(slug);
@@ -137,13 +138,38 @@ public class HookmendClient {
                     "PATCH", "/api/sources/" + encodePathSegment(existingId),
                     objectMapper.writeValueAsString(patchBody));
             if (patchResp.statusCode() == 200) {
-                return parseSource(patchResp.body(), slug);
+                return parseSource(patchResp.body(), slug, false);
             }
             log.warn("Hookmend source PATCH failed status={}", patchResp.statusCode());
             throw unavailable();
         }
         log.warn("Hookmend source POST failed status={}", createResp.statusCode());
         throw unavailable();
+    }
+
+    /**
+     * Rotates the per-source outgoing signing secret on Hookmend via
+     * {@code POST /api/sources/{slug}/outgoing-secret/rotate}.
+     * Returns the new plaintext secret once; never logs the secret or response body.
+     */
+    public String rotateOutgoingSecret(String slug) {
+        HttpResponse<String> resp = sendAdmin(
+                "POST", "/api/sources/" + encodePathSegment(slug) + "/outgoing-secret/rotate", null);
+        if (resp.statusCode() != 200) {
+            log.warn("Hookmend outgoing secret rotate failed status={}", resp.statusCode());
+            throw unavailable();
+        }
+        try {
+            JsonNode json = objectMapper.readTree(resp.body());
+            String secret = json.path("outgoingSecret").asString(null);
+            if (secret == null || secret.isBlank()) {
+                log.warn("Hookmend outgoing secret rotate returned empty secret");
+                throw unavailable();
+            }
+            return secret;
+        } catch (RuntimeException ex) {
+            throw unavailable();
+        }
     }
 
     public void deactivateSource(String hookmendSourceId) {
@@ -286,16 +312,23 @@ public class HookmendClient {
         throw unavailable();
     }
 
-    private HookmendSource parseSource(String body, String fallbackSlug) {
+    private HookmendSource parseSource(String body, String fallbackSlug, boolean extractSecret) {
         try {
             JsonNode json = objectMapper.readTree(body);
             String id = json.path("_id").asString();
             String slug = json.path("slug").asString(fallbackSlug);
             boolean active = json.path("active").asBoolean(true);
+            String outgoingSecret = null;
+            if (extractSecret) {
+                String candidate = json.path("outgoingSecret").asString(null);
+                if (candidate != null && !candidate.isBlank()) {
+                    outgoingSecret = candidate;
+                }
+            }
             if (id == null || id.isBlank()) {
                 throw unavailable();
             }
-            return new HookmendSource(id, slug, active);
+            return new HookmendSource(id, slug, active, outgoingSecret);
         } catch (RuntimeException ex) {
             throw unavailable();
         }
@@ -350,7 +383,7 @@ public class HookmendClient {
     ) {
     }
 
-    public record HookmendSource(String id, String slug, boolean active) {
+    public record HookmendSource(String id, String slug, boolean active, String outgoingSecret) {
     }
 
     public record IngestOutcome(int status, boolean success, boolean retryable, String errorCode) {
