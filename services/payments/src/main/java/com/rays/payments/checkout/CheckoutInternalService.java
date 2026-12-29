@@ -3,12 +3,14 @@ package com.rays.payments.checkout;
 import com.rays.payments.common.ApiException;
 import com.rays.payments.domain.PaymentStatus;
 import com.rays.payments.ledger.FeeCalculator;
+import com.rays.payments.simulator.AuthDispatchWorker;
 import com.rays.payments.simulator.SimulatorClient;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
 
 import java.sql.Timestamp;
@@ -32,19 +34,25 @@ public class CheckoutInternalService {
     );
 
     private final JdbcTemplate jdbcTemplate;
+    private final TransactionTemplate transactionTemplate;
     private final CheckoutSessionRepository sessionRepository;
     private final SimulatorClient simulatorClient;
+    private final AuthDispatchWorker authDispatchWorker;
     private final ObjectMapper objectMapper;
     private final Clock clock = Clock.systemUTC();
 
     public CheckoutInternalService(
             JdbcTemplate jdbcTemplate,
+            TransactionTemplate transactionTemplate,
             CheckoutSessionRepository sessionRepository,
             SimulatorClient simulatorClient,
+            AuthDispatchWorker authDispatchWorker,
             ObjectMapper objectMapper) {
         this.jdbcTemplate = jdbcTemplate;
+        this.transactionTemplate = transactionTemplate;
         this.sessionRepository = sessionRepository;
         this.simulatorClient = simulatorClient;
+        this.authDispatchWorker = authDispatchWorker;
         this.objectMapper = objectMapper;
     }
 
@@ -105,7 +113,11 @@ public class CheckoutInternalService {
         return result;
     }
 
-    @Transactional
+    /**
+     * Atomically creates the checkout payment and durable {@code auth_dispatch_requests} row
+     * in a short DB transaction, then calls the simulator strictly outside any transaction.
+     * Concurrent calls see {@code session.payment_id != null} immediately and replay {@code 200}.
+     */
     public Map<String, Object> startPayment(String token, String method, String outcome, String requestId) {
         if (!ALLOWED_METHODS.contains(method)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", "Invalid payment method");
@@ -116,115 +128,163 @@ public class CheckoutInternalService {
         }
 
         String tokenHash = CheckoutTokenGenerator.hashToken(token);
-        CheckoutSessionEntity session = sessionRepository.findByTokenHashForUpdate(tokenHash)
-                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "NOT_FOUND", "Checkout session not found"));
-
+        String safeRequestId = (requestId == null || requestId.isBlank())
+                ? UUID.randomUUID().toString()
+                : requestId.trim();
+        String leaseOwner = "checkout-" + UUID.randomUUID();
         Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
+        Instant leaseUntil = now.plusMillis(authDispatchWorker.getLeaseMs());
 
-        // If already linked to a payment, return the existing state idempotently (no second payment).
-        if (session.getPaymentId() != null) {
-            String pStatus = jdbcTemplate.queryForObject(
-                    "SELECT status FROM payments WHERE id = ?", String.class, session.getPaymentId());
-            Map<String, Object> replay = new LinkedHashMap<>();
-            replay.put("status", computeEffectiveStatus(session.getStatus(), session.getPaymentId(), pStatus, session.getExpiresAt(), now));
-            replay.put("paymentStatus", pStatus);
-            replay.put("replayed", true);
-            return replay;
-        }
+        StartIntent intent = transactionTemplate.execute(status -> {
+            CheckoutSessionEntity session = sessionRepository.findByTokenHashForUpdate(tokenHash)
+                    .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "NOT_FOUND", "Checkout session not found"));
 
-        if ("open".equals(session.getStatus()) && !session.getExpiresAt().isAfter(now)) {
-            session.setStatus("expired");
-            session.setUpdatedAt(now);
-            sessionRepository.save(session);
-            throw new ApiException(HttpStatus.CONFLICT, "SESSION_EXPIRED", "Checkout session has expired");
-        }
-        if (!"open".equals(session.getStatus())) {
-            throw new ApiException(HttpStatus.CONFLICT, "SESSION_NOT_OPEN", "Checkout session is not open");
-        }
+            // If already linked to a payment, return the existing state idempotently (no second payment).
+            if (session.getPaymentId() != null) {
+                String pStatus = jdbcTemplate.queryForObject(
+                        "SELECT status FROM payments WHERE id = ?", String.class, session.getPaymentId());
+                Map<String, Object> replay = new LinkedHashMap<>();
+                replay.put("status", computeEffectiveStatus(session.getStatus(), session.getPaymentId(), pStatus, session.getExpiresAt(), now));
+                replay.put("paymentStatus", pStatus);
+                replay.put("replayed", true);
+                return new StartIntent(null, 0L, null, replay);
+            }
 
-        FeeCalculator.FeeBreakdown breakdown =
-                FeeCalculator.calculateBreakdown(session.getAmountPaise(), session.getFeePayer());
+            if ("open".equals(session.getStatus()) && !session.getExpiresAt().isAfter(now)) {
+                session.setStatus("expired");
+                session.setUpdatedAt(now);
+                sessionRepository.save(session);
+                throw new ApiException(HttpStatus.CONFLICT, "SESSION_EXPIRED", "Checkout session has expired");
+            }
+            if (!"open".equals(session.getStatus())) {
+                throw new ApiException(HttpStatus.CONFLICT, "SESSION_NOT_OPEN", "Checkout session is not open");
+            }
 
-        UUID paymentId = UUID.randomUUID();
-        try {
+            FeeCalculator.FeeBreakdown breakdown =
+                    FeeCalculator.calculateBreakdown(session.getAmountPaise(), session.getFeePayer());
+
+            UUID paymentId = UUID.randomUUID();
+            try {
+                jdbcTemplate.update(
+                        """
+                        INSERT INTO payments (
+                            id, merchant_id, merchant_reference, amount_paise, currency, status,
+                            fee_payer, customer_fee_paise, capture_mode, version, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'automatic', 0, ?, ?)
+                        """,
+                        paymentId,
+                        session.getMerchantId(),
+                        session.getClientReference(),
+                        session.getAmountPaise(),
+                        session.getCurrency().trim(),
+                        PaymentStatus.CREATED.dbValue(),
+                        breakdown.feePayer(),
+                        breakdown.customerFeePaise(),
+                        Timestamp.from(now),
+                        Timestamp.from(now)
+                );
+            } catch (DataIntegrityViolationException ex) {
+                if (isDuplicateMerchantReference(ex)) {
+                    throw new ApiException(HttpStatus.CONFLICT, "DUPLICATE_MERCHANT_REFERENCE",
+                            "merchantReference already exists for this merchant");
+                }
+                throw ex;
+            }
+
             jdbcTemplate.update(
                     """
-                    INSERT INTO payments (
-                        id, merchant_id, merchant_reference, amount_paise, currency, status,
-                        fee_payer, customer_fee_paise, capture_mode, version, created_at, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'automatic', 0, ?, ?)
+                    INSERT INTO payment_events (id, payment_id, actor, from_status, to_status, reason, created_at)
+                    VALUES (?, ?, ?, NULL, ?, ?, ?)
                     """,
+                    UUID.randomUUID(),
                     paymentId,
-                    session.getMerchantId(),
-                    session.getClientReference(),
-                    session.getAmountPaise(),
-                    session.getCurrency().trim(),
+                    "checkout:" + session.getId(),
                     PaymentStatus.CREATED.dbValue(),
-                    breakdown.feePayer(),
-                    breakdown.customerFeePaise(),
+                    "Checkout payment started (" + method + ")",
+                    Timestamp.from(now)
+            );
+
+            UUID eventId = UUID.randomUUID();
+            Map<String, Object> outboxPayload = new LinkedHashMap<>();
+            outboxPayload.put("eventId", eventId);
+            outboxPayload.put("paymentId", paymentId);
+            outboxPayload.put("merchantId", session.getMerchantId());
+            outboxPayload.put("amountPaise", breakdown.amountPaise());
+            outboxPayload.put("feePaise", breakdown.feePaise());
+            outboxPayload.put("totalPaise", breakdown.totalPaise());
+            outboxPayload.put("netToMerchantPaise", breakdown.netToMerchantPaise());
+            outboxPayload.put("feePayer", breakdown.feePayer());
+            outboxPayload.put("currency", session.getCurrency().trim());
+            outboxPayload.put("status", PaymentStatus.CREATED.dbValue());
+            outboxPayload.put("occurredAt", now);
+            outboxPayload.put("createdAt", now);
+
+            jdbcTemplate.update(
+                    """
+                    INSERT INTO outbox_events (id, aggregate_type, aggregate_id, event_type, payload, status, retry_count, next_attempt_at, created_at)
+                    VALUES (?, 'PAYMENT', ?, 'payment.created', ?::jsonb, 'PENDING', 0, ?, ?)
+                    """,
+                    eventId,
+                    paymentId,
+                    objectMapper.writeValueAsString(outboxPayload),
                     Timestamp.from(now),
                     Timestamp.from(now)
             );
-        } catch (DataIntegrityViolationException ex) {
-            if (isDuplicateMerchantReference(ex)) {
-                throw new ApiException(HttpStatus.CONFLICT, "DUPLICATE_MERCHANT_REFERENCE",
-                        "merchantReference already exists for this merchant");
-            }
-            throw ex;
+
+            jdbcTemplate.update(
+                    """
+                    INSERT INTO auth_dispatch_requests (
+                        payment_id, merchant_id, amount_paise, scenario, request_id,
+                        status, retry_count, max_attempts, next_attempt_at,
+                        locked_by, locked_until, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 'PENDING', 0, ?, ?, ?, ?, ?, ?)
+                    """,
+                    paymentId, session.getMerchantId(), breakdown.totalPaise(), scenario, safeRequestId,
+                    authDispatchWorker.getDefaultMaxAttempts(), Timestamp.from(now),
+                    leaseOwner, Timestamp.from(leaseUntil), Timestamp.from(now), Timestamp.from(now)
+            );
+
+            session.setPaymentId(paymentId);
+            session.setUpdatedAt(now);
+            sessionRepository.save(session);
+
+            return new StartIntent(paymentId, breakdown.totalPaise(), safeRequestId, null);
+        });
+
+        if (intent == null) {
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR",
+                    "Failed to start checkout payment");
+        }
+        if (intent.replayResult() != null) {
+            return intent.replayResult();
         }
 
-        jdbcTemplate.update(
-                """
-                INSERT INTO payment_events (id, payment_id, actor, from_status, to_status, reason, created_at)
-                VALUES (?, ?, ?, NULL, ?, ?, ?)
-                """,
-                UUID.randomUUID(),
-                paymentId,
-                "checkout:" + session.getId(),
-                PaymentStatus.CREATED.dbValue(),
-                "Checkout payment started (" + method + ")",
-                Timestamp.from(now)
-        );
-
-        UUID eventId = UUID.randomUUID();
-        Map<String, Object> outboxPayload = new LinkedHashMap<>();
-        outboxPayload.put("eventId", eventId);
-        outboxPayload.put("paymentId", paymentId);
-        outboxPayload.put("merchantId", session.getMerchantId());
-        outboxPayload.put("amountPaise", breakdown.amountPaise());
-        outboxPayload.put("feePaise", breakdown.feePaise());
-        outboxPayload.put("totalPaise", breakdown.totalPaise());
-        outboxPayload.put("netToMerchantPaise", breakdown.netToMerchantPaise());
-        outboxPayload.put("feePayer", breakdown.feePayer());
-        outboxPayload.put("currency", session.getCurrency().trim());
-        outboxPayload.put("status", PaymentStatus.CREATED.dbValue());
-        outboxPayload.put("occurredAt", now);
-        outboxPayload.put("createdAt", now);
-
-        jdbcTemplate.update(
-                """
-                INSERT INTO outbox_events (id, aggregate_type, aggregate_id, event_type, payload, status, retry_count, next_attempt_at, created_at)
-                VALUES (?, 'PAYMENT', ?, 'payment.created', ?::jsonb, 'PENDING', 0, ?, ?)
-                """,
-                eventId,
-                paymentId,
-                objectMapper.writeValueAsString(outboxPayload),
-                Timestamp.from(now),
-                Timestamp.from(now)
-        );
-
-        session.setPaymentId(paymentId);
-        session.setUpdatedAt(now);
-        sessionRepository.save(session);
-
-        simulatorClient.requestAuthorization(paymentId, breakdown.totalPaise(), scenario, requestId);
+        // Call simulator strictly outside any database transaction.
+        try {
+            simulatorClient.requestAuthorization(intent.paymentId(), intent.totalPaise(), scenario, intent.requestId());
+            authDispatchWorker.markDispatchedIfOwned(intent.paymentId(), leaseOwner);
+        } catch (RuntimeException ex) {
+            String errCode = ex instanceof ApiException api ? api.getCode() : "processor_unavailable";
+            authDispatchWorker.markRetryIfOwned(
+                    intent.paymentId(), leaseOwner, 1, Instant.now(clock).plusMillis(500L), errCode);
+            throw ex;
+        }
 
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("status", "processing");
         res.put("paymentStatus", PaymentStatus.CREATED.dbValue());
         res.put("replayed", false);
         return res;
+    }
+
+    private record StartIntent(
+            UUID paymentId,
+            long totalPaise,
+            String requestId,
+            Map<String, Object> replayResult
+    ) {
     }
 
     @Transactional(readOnly = true)

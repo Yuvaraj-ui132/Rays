@@ -8,6 +8,7 @@ import com.rays.payments.domain.PaymentStatus;
 import com.rays.payments.ledger.FeeCalculator;
 import com.rays.payments.ledger.LedgerAccountManager;
 import com.rays.payments.ledger.LedgerClient;
+import com.rays.payments.simulator.AuthDispatchWorker;
 import com.rays.payments.simulator.SimulatorClient;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
@@ -15,6 +16,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
 
 import java.sql.ResultSet;
@@ -41,6 +43,7 @@ public class PaymentApiService {
     private static final String DUPLICATE_REF_CONSTRAINT = "uq_payments_merchant_reference";
 
     private final JdbcTemplate jdbcTemplate;
+    private final TransactionTemplate transactionTemplate;
     private final ObjectMapper objectMapper;
     private final IdempotencyHelper idempotencyHelper;
     private final PaymentRepository paymentRepository;
@@ -48,18 +51,22 @@ public class PaymentApiService {
     private final LedgerAccountManager ledgerAccountManager;
     private final LedgerClient ledgerClient;
     private final SimulatorClient simulatorClient;
+    private final AuthDispatchWorker authDispatchWorker;
     private final Clock clock = Clock.systemUTC();
 
     public PaymentApiService(
             JdbcTemplate jdbcTemplate,
+            TransactionTemplate transactionTemplate,
             ObjectMapper objectMapper,
             IdempotencyHelper idempotencyHelper,
             PaymentRepository paymentRepository,
             PaymentStateMachine paymentStateMachine,
             LedgerAccountManager ledgerAccountManager,
             LedgerClient ledgerClient,
-            SimulatorClient simulatorClient) {
+            SimulatorClient simulatorClient,
+            AuthDispatchWorker authDispatchWorker) {
         this.jdbcTemplate = jdbcTemplate;
+        this.transactionTemplate = transactionTemplate;
         this.objectMapper = objectMapper;
         this.idempotencyHelper = idempotencyHelper;
         this.paymentRepository = paymentRepository;
@@ -67,6 +74,7 @@ public class PaymentApiService {
         this.ledgerAccountManager = ledgerAccountManager;
         this.ledgerClient = ledgerClient;
         this.simulatorClient = simulatorClient;
+        this.authDispatchWorker = authDispatchWorker;
     }
 
     @Transactional
@@ -161,7 +169,12 @@ public class PaymentApiService {
         return new CreatePaymentResult(HttpStatus.CREATED.value(), responseJson, false);
     }
 
-    @Transactional
+    /**
+     * Commits a durable {@code auth_dispatch_requests} row in a short DB transaction,
+     * then calls the simulator strictly outside any database transaction.
+     * On failure, schedules automatic retry via {@link AuthDispatchWorker} and releases
+     * the uncommitted idempotency reservation so callers can retry with the same key.
+     */
     public CreatePaymentResult confirmPayment(
             UUID merchantId,
             UUID paymentId,
@@ -174,23 +187,138 @@ public class PaymentApiService {
         canonical.put("path", "/v1/payments/" + paymentId + "/confirm");
         canonical.put("testScenario", scenario);
         String requestHash = idempotencyHelper.hashCanonical(canonical);
+        String safeRequestId = (requestId == null || requestId.isBlank())
+                ? UUID.randomUUID().toString()
+                : requestId.trim();
+        String leaseOwner = "confirm-" + UUID.randomUUID();
+        Instant leaseUntil = now.plusMillis(authDispatchWorker.getLeaseMs());
 
-        IdempotencyHelper.Reservation reservation =
-                idempotencyHelper.reserveOrReplay(merchantId, idempotencyKey, requestHash, now);
-        if (reservation.isReplay()) {
-            return new CreatePaymentResult(
-                    reservation.replay().status(), reservation.replay().bodyJson(), true);
+        ConfirmIntent intent = transactionTemplate.execute(status -> {
+            IdempotencyHelper.Reservation reservation =
+                    idempotencyHelper.reserveOrReplay(merchantId, idempotencyKey, requestHash, now, leaseUntil);
+            if (reservation.isReplay()) {
+                return new ConfirmIntent(null, 0L, null, false, false,
+                        new CreatePaymentResult(
+                                reservation.replay().status(), reservation.replay().bodyJson(), true));
+            }
+
+            PaymentEntity payment = lockMerchantPaymentOr404(merchantId, paymentId);
+            if (payment.getStatus() != PaymentStatus.CREATED) {
+                if (reservation.resumed()) {
+                    // Crashed after intent/dispatch committed; if already dispatched or authorized,
+                    // finalize the idempotency row with 202 instead of a spurious 409.
+                    List<String> dispStatuses = jdbcTemplate.query(
+                            "SELECT status FROM auth_dispatch_requests WHERE payment_id = ?",
+                            (rs, rowNum) -> rs.getString("status"),
+                            paymentId
+                    );
+                    if (payment.getStatus() == PaymentStatus.AUTHORIZED
+                            || (!dispStatuses.isEmpty() && "DISPATCHED".equals(dispStatuses.getFirst()))) {
+                        return new ConfirmIntent(reservation.keyRowId(), 0L, safeRequestId, false, true, null);
+                    }
+                }
+                throw new ApiException(HttpStatus.CONFLICT, "INVALID_PAYMENT_STATE",
+                        "Only created payments can be confirmed");
+            }
+
+            FeeCalculator.FeeBreakdown confirmBreakdown =
+                    FeeCalculator.calculateBreakdown(payment.getAmountPaise(), payment.getFeePayer());
+
+            int inserted = jdbcTemplate.update(
+                    """
+                    INSERT INTO auth_dispatch_requests (
+                        payment_id, merchant_id, amount_paise, scenario, request_id,
+                        status, retry_count, max_attempts, next_attempt_at,
+                        locked_by, locked_until, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 'PENDING', 0, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (payment_id) DO NOTHING
+                    """,
+                    paymentId, merchantId, confirmBreakdown.totalPaise(), scenario, safeRequestId,
+                    authDispatchWorker.getDefaultMaxAttempts(), Timestamp.from(now),
+                    leaseOwner, Timestamp.from(leaseUntil), Timestamp.from(now), Timestamp.from(now)
+            );
+
+            if (inserted == 1) {
+                return new ConfirmIntent(reservation.keyRowId(), confirmBreakdown.totalPaise(),
+                        safeRequestId, true, false, null);
+            }
+
+            // Existing dispatch row: either already dispatched, actively leased, or awaiting retry.
+            Map<String, Object> existing = jdbcTemplate.queryForMap(
+                    """
+                    SELECT status, scenario, request_id, amount_paise, locked_until
+                    FROM auth_dispatch_requests
+                    WHERE payment_id = ?
+                    FOR UPDATE
+                    """,
+                    paymentId
+            );
+            String dStatus = (String) existing.get("status");
+            String dReqId = (String) existing.get("request_id");
+            long dAmount = ((Number) existing.get("amount_paise")).longValue();
+            Timestamp dLockedUntilTs = (Timestamp) existing.get("locked_until");
+            Instant dLockedUntil = dLockedUntilTs == null ? null : dLockedUntilTs.toInstant();
+
+            if ("DISPATCHED".equals(dStatus)) {
+                return new ConfirmIntent(reservation.keyRowId(), dAmount, dReqId, false, true, null);
+            }
+            if ("PENDING".equals(dStatus) && dLockedUntil != null && dLockedUntil.isAfter(now)) {
+                // Another worker currently holds an active lease to dispatch this payment.
+                return new ConfirmIntent(reservation.keyRowId(), dAmount, dReqId, false, true, null);
+            }
+
+            // Reclaim unlocked / expired / dead-lettered dispatch row for immediate retry.
+            jdbcTemplate.update(
+                    """
+                    UPDATE auth_dispatch_requests
+                    SET status = 'PENDING', scenario = ?, amount_paise = ?,
+                        locked_by = ?, locked_until = ?, next_attempt_at = ?, updated_at = ?
+                    WHERE payment_id = ?
+                    """,
+                    scenario, confirmBreakdown.totalPaise(),
+                    leaseOwner, Timestamp.from(leaseUntil), Timestamp.from(now), Timestamp.from(now),
+                    paymentId
+            );
+            return new ConfirmIntent(reservation.keyRowId(), confirmBreakdown.totalPaise(),
+                    dReqId, true, false, null);
+        });
+
+        if (intent == null) {
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR",
+                    "Failed to confirm payment");
+        }
+        if (intent.replayResult() != null) {
+            return intent.replayResult();
         }
 
-        PaymentEntity payment = lockMerchantPaymentOr404(merchantId, paymentId);
-        if (payment.getStatus() != PaymentStatus.CREATED) {
-            throw new ApiException(HttpStatus.CONFLICT, "INVALID_PAYMENT_STATE",
-                    "Only created payments can be confirmed");
+        if (intent.shouldDispatch()) {
+            try {
+                simulatorClient.requestAuthorization(paymentId, intent.totalPaise(), scenario, intent.requestId());
+                authDispatchWorker.markDispatchedIfOwned(paymentId, leaseOwner);
+            } catch (RuntimeException ex) {
+                String errCode = ex instanceof ApiException api ? api.getCode() : "processor_unavailable";
+                transactionTemplate.executeWithoutResult(status -> {
+                    jdbcTemplate.update(
+                            """
+                            UPDATE auth_dispatch_requests
+                            SET retry_count = retry_count + 1, next_attempt_at = ?, last_error = ?,
+                                locked_by = NULL, locked_until = NULL, updated_at = ?
+                            WHERE payment_id = ? AND status = 'PENDING' AND locked_by = ?
+                            """,
+                            Timestamp.from(Instant.now(clock).plusMillis(500L)),
+                            errCode,
+                            Timestamp.from(Instant.now(clock).truncatedTo(ChronoUnit.MICROS)),
+                            paymentId, leaseOwner
+                    );
+                    jdbcTemplate.update(
+                            "DELETE FROM idempotency_keys WHERE id = ? AND response_status IS NULL",
+                            intent.idempotencyKeyRowId()
+                    );
+                });
+                throw ex;
+            }
         }
-
-        FeeCalculator.FeeBreakdown confirmBreakdown =
-                FeeCalculator.calculateBreakdown(payment.getAmountPaise(), payment.getFeePayer());
-        simulatorClient.requestAuthorization(paymentId, confirmBreakdown.totalPaise(), scenario, requestId);
 
         ConfirmResponse response = new ConfirmResponse(
                 paymentId,
@@ -198,9 +326,20 @@ public class PaymentApiService {
                 "authorization requested"
         );
         String responseJson = objectMapper.writeValueAsString(response);
-        idempotencyHelper.storeResponse(reservation.keyRowId(), HttpStatus.ACCEPTED.value(), responseJson);
+        transactionTemplate.executeWithoutResult(status ->
+                idempotencyHelper.storeResponse(intent.idempotencyKeyRowId(), HttpStatus.ACCEPTED.value(), responseJson));
 
         return new CreatePaymentResult(HttpStatus.ACCEPTED.value(), responseJson, false);
+    }
+
+    private record ConfirmIntent(
+            UUID idempotencyKeyRowId,
+            long totalPaise,
+            String requestId,
+            boolean shouldDispatch,
+            boolean alreadyDispatchedOrLeased,
+            CreatePaymentResult replayResult
+    ) {
     }
 
     @Transactional

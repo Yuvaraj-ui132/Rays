@@ -509,7 +509,11 @@ class WebhookAndOutboxIT {
         }
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT status FROM outbox_events WHERE aggregate_id = ?", String.class, payCrash)).isEqualTo("PENDING");
-        // Retry sends exact same deliveryId; hookmend dedups (200) and relay marks PUBLISHED
+        // Active lease prevents immediate reclaim; after lease expires, retry sends exact same deliveryId
+        assertThat(outboxRelay.relayOnce().claimed()).isZero();
+        jdbcTemplate.update(
+                "UPDATE outbox_events SET locked_until = ? WHERE aggregate_id = ?",
+                Timestamp.from(Instant.now().minusSeconds(1)), payCrash);
         OutboxRelay.RelayStats crashRetry = outboxRelay.relayOnce();
         assertThat(crashRetry.published()).isEqualTo(1);
         assertThat(jdbcTemplate.queryForObject(

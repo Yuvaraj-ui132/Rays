@@ -41,6 +41,7 @@ Node 20 / Express 5 (ESM) service on the internal Docker Compose network (not pu
 ## Known Limits
 
 - **In-memory pending callbacks:** Scheduled callbacks are stored in memory. If the simulator restarts, pending callbacks are lost; a payments-side sweeper for stale `created` payments is planned later.
+- **Background retry after failed confirm:** Because `services/payments` commits a durable `auth_dispatch_requests` row before calling `/v1/authorize`, a `confirm` that returns `503` is **still retried in the background** and **may authorize later**. If dispatch retries are exhausted, payments marks the payment `failed` (`authorization_dispatch_exhausted`) **even if the simulator received the request**; late callbacks arriving afterward are recorded and ignored.
 - **Bounded deduplication window (`SIMULATOR_MAX_TRACKED_PAYMENTS`, default `100000`):** Tracked `paymentId`s live in a bounded FIFO set that evicts the oldest entries first to cap memory. A payment evicted from the set may be accepted for authorization again, which is acceptable because `services/payments` only confirms payments currently in `created`.
 - **Single-client rate limit (`SIMULATOR_RATE_LIMIT_PER_MINUTE`, default `600`):** Because `services/payments` is the only client calling `/v1/authorize`, the per-IP limiter caps total aggregate authorization requests per minute from that instance.
 - **Best-effort card guard:** Like `services/payments`, the Luhn check is a test-mode safeguard, not a security control.

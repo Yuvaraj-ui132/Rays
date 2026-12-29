@@ -74,6 +74,23 @@ payments:
     max-attempts: ${OUTBOX_RELAY_MAX_ATTEMPTS:10}
     backoff-base-ms: ${OUTBOX_RELAY_BACKOFF_BASE_MS:500}
     backoff-max-ms: ${OUTBOX_RELAY_BACKOFF_MAX_MS:30000}
+    lease-ms: ${OUTBOX_RELAY_LEASE_MS:30000}
+  webhook-sync:
+    enabled: ${WEBHOOK_SYNC_ENABLED:true}
+    interval-ms: ${WEBHOOK_SYNC_INTERVAL_MS:1000}
+    batch-size: ${WEBHOOK_SYNC_BATCH_SIZE:10}
+    max-attempts: ${WEBHOOK_SYNC_MAX_ATTEMPTS:10}
+    backoff-base-ms: ${WEBHOOK_SYNC_BACKOFF_BASE_MS:500}
+    backoff-max-ms: ${WEBHOOK_SYNC_BACKOFF_MAX_MS:30000}
+    lease-ms: ${WEBHOOK_SYNC_LEASE_MS:30000}
+  auth-dispatch:
+    enabled: ${AUTH_DISPATCH_ENABLED:true}
+    interval-ms: ${AUTH_DISPATCH_INTERVAL_MS:1000}
+    batch-size: ${AUTH_DISPATCH_BATCH_SIZE:25}
+    max-attempts: ${AUTH_DISPATCH_MAX_ATTEMPTS:10}
+    backoff-base-ms: ${AUTH_DISPATCH_BACKOFF_BASE_MS:500}
+    backoff-max-ms: ${AUTH_DISPATCH_BACKOFF_MAX_MS:30000}
+    lease-ms: ${AUTH_DISPATCH_LEASE_MS:30000}
   rate-limit:
     ip-per-minute: ${PAYMENTS_RATE_LIMIT_IP_PER_MINUTE:300}
     key-per-minute: ${PAYMENTS_RATE_LIMIT_KEY_PER_MINUTE:60}

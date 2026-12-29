@@ -70,6 +70,7 @@ Allowed transitions:
 - `simulator` sends callbacks to `POST /internal/processor-events` on `payments` signed with `PAYMENTS_PROCESSOR_SECRET` (`HMAC-SHA256("<timestamp>.<eventId>.<rawBody>")`, headers `X-Rayspay-Timestamp` and `X-Rayspay-Signature`, 5-minute timestamp window, checked over raw bytes before parsing).
 - Duplicate `eventId`s are ignored. Callbacks for payments no longer in `created` are recorded and answered `200 {"result":"ignored"}`.
 - Pending callbacks live in memory and are lost if the simulator restarts.
+- `confirm` and checkout start commit a durable `auth_dispatch_requests` row first and call the simulator outside any DB transaction. A failed `confirm` (`503`) is **still retried automatically in the background** by `AuthDispatchWorker` and **may authorize later**. If retries are exhausted (`AUTH_DISPATCH_MAX_ATTEMPTS`), the payment is marked `failed` (`authorization_dispatch_exhausted`) **even if the simulator actually received the request** (for example, when its response was lost before the callback arrived). Any later callback is recorded and ignored without double-authorizing.
 - See [docs/SIMULATOR.md](./SIMULATOR.md).
 
 ## 7. How Payments talks to Hookmend (optional)
