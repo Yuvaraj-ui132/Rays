@@ -89,7 +89,7 @@ public class WebhookEndpointService {
         // Phase 1: short TX to reserve idempotency key and durable sync intent (zero HTTP).
         IntentOutcome intent = transactionTemplate.execute(status -> {
             IdempotencyHelper.Reservation reservation =
-                    idempotencyHelper.reserveOrReplay(merchantId, idempotencyKey, requestHash, now);
+                    idempotencyHelper.reserveOrReplay(merchantId, idempotencyKey, requestHash, now, leaseUntil);
             if (reservation.isReplay()) {
                 return new IntentOutcome(
                         null, null, 0L,
@@ -98,17 +98,79 @@ public class WebhookEndpointService {
             }
 
             acquireMerchantWebhookLock(merchantId);
+
+            if (reservation.resumed()) {
+                // Crashed after Phase 1 committed and before response was stored: inspect existing op first
+                // so a retry with the same key never creates a duplicate endpoint row.
+                List<ExistingOpRow> prevOps = jdbcTemplate.query(
+                        """
+                        SELECT id, status, target_endpoint_id, sync_version, locked_until
+                        FROM webhook_sync_ops
+                        WHERE idempotency_key_row_id = ?
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                        FOR UPDATE
+                        """,
+                        (rs, rowNum) -> {
+                            Timestamp lu = rs.getTimestamp("locked_until");
+                            return new ExistingOpRow(
+                                    rs.getObject("id", UUID.class),
+                                    rs.getString("status"),
+                                    rs.getObject("target_endpoint_id", UUID.class),
+                                    rs.getLong("sync_version"),
+                                    lu == null ? null : lu.toInstant()
+                            );
+                        },
+                        reservation.keyRowId()
+                );
+                if (!prevOps.isEmpty()) {
+                    ExistingOpRow prev = prevOps.getFirst();
+                    if ("COMPLETED".equals(prev.status()) && prev.targetEndpointId() != null) {
+                        List<WebhookEndpointResponse> existingEp = jdbcTemplate.query(
+                                """
+                                SELECT id, url, active, hookmend_slug, schema_status, schema_last_error, created_at, updated_at
+                                FROM webhook_endpoints WHERE id = ?
+                                """,
+                                WebhookEndpointService::mapResponse,
+                                prev.targetEndpointId()
+                        );
+                        if (!existingEp.isEmpty()) {
+                            String json = objectMapper.writeValueAsString(existingEp.getFirst());
+                            idempotencyHelper.storeResponse(reservation.keyRowId(), HttpStatus.CREATED.value(), json);
+                            return new IntentOutcome(null, null, 0L,
+                                    new RegistrationResult(HttpStatus.CREATED.value(), json, true));
+                        }
+                    } else if ("PENDING".equals(prev.status())) {
+                        if (prev.lockedUntil() != null && prev.lockedUntil().isAfter(now)) {
+                            throw new ApiException(HttpStatus.CONFLICT, "IDEMPOTENCY_IN_PROGRESS",
+                                    "Request with this Idempotency-Key is in progress", 1);
+                        }
+                        // Reclaim expired op with same sync_version.
+                        jdbcTemplate.update(
+                                """
+                                UPDATE webhook_sync_ops
+                                SET locked_by = ?, locked_until = ?, next_attempt_at = ?, updated_at = ?
+                                WHERE id = ? AND status = 'PENDING'
+                                """,
+                                leaseOwner, Timestamp.from(leaseUntil), Timestamp.from(now), Timestamp.from(now),
+                                prev.id()
+                        );
+                        return new IntentOutcome(prev.id(), reservation.keyRowId(), prev.syncVersion(), null);
+                    }
+                }
+            }
+
             long nextVersion = nextSyncVersion(merchantId);
             UUID opId = UUID.randomUUID();
             jdbcTemplate.update(
                     """
                     INSERT INTO webhook_sync_ops (
-                        id, merchant_id, op_type, url, hookmend_slug, sync_version,
+                        id, merchant_id, idempotency_key_row_id, op_type, url, hookmend_slug, sync_version,
                         status, retry_count, next_attempt_at, locked_by, locked_until, created_at, updated_at
                     )
-                    VALUES (?, ?, 'UPSERT', ?, ?, ?, 'PENDING', 0, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, 'UPSERT', ?, ?, ?, 'PENDING', 0, ?, ?, ?, ?, ?)
                     """,
-                    opId, merchantId, validatedUrl, slug, nextVersion,
+                    opId, merchantId, reservation.keyRowId(), validatedUrl, slug, nextVersion,
                     Timestamp.from(now), leaseOwner, Timestamp.from(leaseUntil),
                     Timestamp.from(now), Timestamp.from(now)
             );
@@ -282,26 +344,32 @@ public class WebhookEndpointService {
                 return null;
             }
 
+            List<UUID> idemRowIds = jdbcTemplate.query(
+                    "SELECT idempotency_key_row_id FROM webhook_sync_ops WHERE id = ? AND idempotency_key_row_id IS NOT NULL",
+                    (rs, rowNum) -> rs.getObject("idempotency_key_row_id", UUID.class),
+                    opId
+            );
+
             boolean isLatest = isLatestVersion(merchantId, syncVersion);
-            UUID endpointId = null;
+            UUID endpointId = UUID.randomUUID();
             if (isLatest) {
                 jdbcTemplate.update(
                         "UPDATE webhook_endpoints SET active = FALSE, updated_at = ? WHERE merchant_id = ? AND active = TRUE",
                         Timestamp.from(now), merchantId
                 );
-                endpointId = UUID.randomUUID();
-                jdbcTemplate.update(
-                        """
-                        INSERT INTO webhook_endpoints (
-                            id, merchant_id, url, hookmend_source_id, hookmend_slug,
-                            active, sync_version, schema_status, schema_last_error, created_at, updated_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, TRUE, ?, ?, NULL, ?, ?)
-                        """,
-                        endpointId, merchantId, url, source.id(), source.slug(),
-                        syncVersion, SCHEMA_STATUS_PENDING, Timestamp.from(now), Timestamp.from(now)
-                );
-            } else {
+            }
+            jdbcTemplate.update(
+                    """
+                    INSERT INTO webhook_endpoints (
+                        id, merchant_id, url, hookmend_source_id, hookmend_slug,
+                        active, sync_version, schema_status, schema_last_error, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                    """,
+                    endpointId, merchantId, url, source.id(), source.slug(),
+                    isLatest, syncVersion, SCHEMA_STATUS_PENDING, Timestamp.from(now), Timestamp.from(now)
+            );
+            if (!isLatest) {
                 enqueueRepairForWinningState(merchantId, now);
             }
 
@@ -314,7 +382,21 @@ public class WebhookEndpointService {
                     """,
                     endpointId, source.id(), Timestamp.from(now), opId, leaseOwner
             );
-            return endpointId;
+
+            if (!idemRowIds.isEmpty()) {
+                // Store non-secret response so a later client retry with the same Idempotency-Key replays 201 cleanly.
+                WebhookEndpointResponse resp = new WebhookEndpointResponse(
+                        endpointId, url, isLatest, source.slug(), SCHEMA_STATUS_PENDING, null, now, now);
+                jdbcTemplate.update(
+                        """
+                        UPDATE idempotency_keys
+                        SET response_status = ?, response_body = ?::jsonb, in_progress_until = NULL
+                        WHERE id = ? AND response_status IS NULL
+                        """,
+                        HttpStatus.CREATED.value(), objectMapper.writeValueAsString(resp), idemRowIds.getFirst()
+                );
+            }
+            return isLatest ? endpointId : null;
         });
     }
 
@@ -636,6 +718,11 @@ public class WebhookEndpointService {
             failed += outcome.summary().failed();
         }
         return new BackfillResult(sources.size(), created, alreadyExists, failed);
+    }
+
+    private record ExistingOpRow(
+            UUID id, String status, UUID targetEndpointId, long syncVersion, Instant lockedUntil
+    ) {
     }
 
     private record IntentOutcome(

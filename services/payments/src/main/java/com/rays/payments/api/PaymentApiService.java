@@ -195,7 +195,7 @@ public class PaymentApiService {
 
         ConfirmIntent intent = transactionTemplate.execute(status -> {
             IdempotencyHelper.Reservation reservation =
-                    idempotencyHelper.reserveOrReplay(merchantId, idempotencyKey, requestHash, now);
+                    idempotencyHelper.reserveOrReplay(merchantId, idempotencyKey, requestHash, now, leaseUntil);
             if (reservation.isReplay()) {
                 return new ConfirmIntent(null, 0L, null, false, false,
                         new CreatePaymentResult(
@@ -204,6 +204,19 @@ public class PaymentApiService {
 
             PaymentEntity payment = lockMerchantPaymentOr404(merchantId, paymentId);
             if (payment.getStatus() != PaymentStatus.CREATED) {
+                if (reservation.resumed()) {
+                    // Crashed after intent/dispatch committed; if already dispatched or authorized,
+                    // finalize the idempotency row with 202 instead of a spurious 409.
+                    List<String> dispStatuses = jdbcTemplate.query(
+                            "SELECT status FROM auth_dispatch_requests WHERE payment_id = ?",
+                            (rs, rowNum) -> rs.getString("status"),
+                            paymentId
+                    );
+                    if (payment.getStatus() == PaymentStatus.AUTHORIZED
+                            || (!dispStatuses.isEmpty() && "DISPATCHED".equals(dispStatuses.getFirst()))) {
+                        return new ConfirmIntent(reservation.keyRowId(), 0L, safeRequestId, false, true, null);
+                    }
+                }
                 throw new ApiException(HttpStatus.CONFLICT, "INVALID_PAYMENT_STATE",
                         "Only created payments can be confirmed");
             }

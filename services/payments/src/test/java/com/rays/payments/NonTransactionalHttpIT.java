@@ -397,6 +397,215 @@ class NonTransactionalHttpIT {
                 "SELECT status FROM payments WHERE id = ?", String.class, payExhaust)).isEqualTo("failed");
     }
 
+    @Test
+    void confirmIdempotencyCrashWindowResumesSameHashAndRejectsDifferentHash() throws Exception {
+        MerchantCreds m = bootstrapMerchant();
+        UUID payId = createPayment(m, 5500L);
+        String idemKey = "crash-c-" + UUID.randomUUID();
+        String sameHash = sha256Json("{\"method\":\"POST\",\"path\":\"/v1/payments/" + payId
+                + "/confirm\",\"testScenario\":\"success\"}");
+        UUID idemId = UUID.randomUUID();
+        Instant now = Instant.now();
+
+        // Simulate crash after TX1 reserved idempotency_keys (response_status NULL, active in-progress lease)
+        jdbcTemplate.update(
+                """
+                INSERT INTO idempotency_keys (id, merchant_id, key, request_hash, in_progress_until, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                idemId, m.id(), idemKey, sameHash,
+                Timestamp.from(now.plusSeconds(60)), Timestamp.from(now), Timestamp.from(now.plusSeconds(86400))
+        );
+
+        // Active lease: different hash -> 422, same hash -> 409 IDEMPOTENCY_IN_PROGRESS
+        mockMvc.perform(post("/v1/payments/" + payId + "/confirm")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, idemKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"testScenario\":\"insufficient_funds\"}"))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.code").value("IDEMPOTENCY_KEY_REUSED"));
+        mockMvc.perform(post("/v1/payments/" + payId + "/confirm")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, idemKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"testScenario\":\"success\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("IDEMPOTENCY_IN_PROGRESS"));
+
+        // Lease expires after crash: different hash STILL rejected 422; same hash resumes safely -> 202
+        jdbcTemplate.update("UPDATE idempotency_keys SET in_progress_until = ? WHERE id = ?",
+                Timestamp.from(now.minusSeconds(2)), idemId);
+        mockMvc.perform(post("/v1/payments/" + payId + "/confirm")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, idemKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"testScenario\":\"insufficient_funds\"}"))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.code").value("IDEMPOTENCY_KEY_REUSED"));
+        mockMvc.perform(post("/v1/payments/" + payId + "/confirm")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, idemKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"testScenario\":\"success\"}"))
+                .andExpect(status().isAccepted());
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT response_status FROM idempotency_keys WHERE id = ?", Integer.class, idemId)).isEqualTo(202);
+        // Subsequent replay returns 202 replayed
+        mockMvc.perform(post("/v1/payments/" + payId + "/confirm")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, idemKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"testScenario\":\"success\"}"))
+                .andExpect(status().isAccepted())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers
+                        .header().string(PaymentController.IDEMPOTENT_REPLAYED_HEADER, "true"));
+
+        // Crash after simulator already authorized the payment -> resumed same key returns 202 (not 409)
+        UUID payAuth = createPayment(m, 6500L);
+        jdbcTemplate.update("UPDATE payments SET status = 'authorized' WHERE id = ?", payAuth);
+        String authKey = "crash-auth-" + UUID.randomUUID();
+        String authHash = sha256Json("{\"method\":\"POST\",\"path\":\"/v1/payments/" + payAuth
+                + "/confirm\",\"testScenario\":\"success\"}");
+        jdbcTemplate.update(
+                """
+                INSERT INTO idempotency_keys (id, merchant_id, key, request_hash, in_progress_until, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                UUID.randomUUID(), m.id(), authKey, authHash,
+                Timestamp.from(now.minusSeconds(2)), Timestamp.from(now), Timestamp.from(now.plusSeconds(86400))
+        );
+        mockMvc.perform(post("/v1/payments/" + payAuth + "/confirm")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, authKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"testScenario\":\"success\"}"))
+                .andExpect(status().isAccepted());
+    }
+
+    @Test
+    void webhookRegistrationCrashWindowResumesWithoutDuplicateEndpointAndRejectsDifferentHash() throws Exception {
+        MerchantCreds m = bootstrapMerchant();
+        String url = "https://example.com/wh-crash-resume";
+        String otherUrl = "https://example.com/wh-other";
+        String idemKey = "wh-crash-" + UUID.randomUUID();
+        String sameHash = sha256Json("{\"method\":\"POST\",\"path\":\"/v1/webhook-endpoints\",\"url\":\"" + url + "\"}");
+        UUID idemId = UUID.randomUUID();
+        UUID opId = UUID.randomUUID();
+        Instant now = Instant.now();
+
+        jdbcTemplate.update(
+                """
+                INSERT INTO idempotency_keys (id, merchant_id, key, request_hash, in_progress_until, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                idemId, m.id(), idemKey, sameHash,
+                Timestamp.from(now.plusSeconds(60)), Timestamp.from(now), Timestamp.from(now.plusSeconds(86400))
+        );
+        jdbcTemplate.update(
+                """
+                INSERT INTO webhook_sync_ops (
+                    id, merchant_id, idempotency_key_row_id, op_type, url, hookmend_slug, sync_version,
+                    status, retry_count, next_attempt_at, locked_by, locked_until, created_at, updated_at
+                )
+                VALUES (?, ?, ?, 'UPSERT', ?, ?, 1, 'PENDING', 0, ?, 'dead-w', ?, ?, ?)
+                """,
+                opId, m.id(), idemId, url, HookmendClient.sourceSlugForMerchant(m.id()),
+                Timestamp.from(now), Timestamp.from(now.plusSeconds(60)),
+                Timestamp.from(now), Timestamp.from(now)
+        );
+
+        // Active lease: different URL -> 422, same URL -> 409 IDEMPOTENCY_IN_PROGRESS
+        mockMvc.perform(post("/v1/webhook-endpoints")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, idemKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"" + otherUrl + "\"}"))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.code").value("IDEMPOTENCY_KEY_REUSED"));
+        mockMvc.perform(post("/v1/webhook-endpoints")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, idemKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"" + url + "\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("IDEMPOTENCY_IN_PROGRESS"));
+
+        // Expire both leases: different URL STILL 422; same URL resumes cleanly -> 201 and 1 row
+        jdbcTemplate.update("UPDATE idempotency_keys SET in_progress_until = ? WHERE id = ?",
+                Timestamp.from(now.minusSeconds(2)), idemId);
+        jdbcTemplate.update("UPDATE webhook_sync_ops SET locked_until = ? WHERE id = ?",
+                Timestamp.from(now.minusSeconds(2)), opId);
+
+        mockMvc.perform(post("/v1/webhook-endpoints")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, idemKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"" + otherUrl + "\"}"))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.code").value("IDEMPOTENCY_KEY_REUSED"));
+        mockMvc.perform(post("/v1/webhook-endpoints")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, idemKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"" + url + "\"}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.active").value(true));
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM webhook_endpoints WHERE merchant_id = ?", Integer.class, m.id())).isEqualTo(1);
+        mockMvc.perform(post("/v1/webhook-endpoints")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, idemKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"" + url + "\"}"))
+                .andExpect(status().isCreated())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers
+                        .header().string(PaymentController.IDEMPOTENT_REPLAYED_HEADER, "true"));
+
+        // Reconciler completes a crashed op BEFORE client retries -> client retry replays 201 with 1 endpoint row
+        MerchantCreds m2 = bootstrapMerchant();
+        String url2 = "https://example.com/wh-rec-first";
+        String key2 = "wh-rec-" + UUID.randomUUID();
+        String hash2 = sha256Json("{\"method\":\"POST\",\"path\":\"/v1/webhook-endpoints\",\"url\":\"" + url2 + "\"}");
+        UUID idem2 = UUID.randomUUID();
+        jdbcTemplate.update(
+                """
+                INSERT INTO idempotency_keys (id, merchant_id, key, request_hash, in_progress_until, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                idem2, m2.id(), key2, hash2,
+                Timestamp.from(now.minusSeconds(2)), Timestamp.from(now), Timestamp.from(now.plusSeconds(86400))
+        );
+        jdbcTemplate.update(
+                """
+                INSERT INTO webhook_sync_ops (
+                    id, merchant_id, idempotency_key_row_id, op_type, url, hookmend_slug, sync_version,
+                    status, retry_count, next_attempt_at, locked_by, locked_until, created_at, updated_at
+                )
+                VALUES (?, ?, ?, 'UPSERT', ?, ?, 1, 'PENDING', 0, ?, 'dead-w2', ?, ?, ?)
+                """,
+                UUID.randomUUID(), m2.id(), idem2, url2, HookmendClient.sourceSlugForMerchant(m2.id()),
+                Timestamp.from(now.minusSeconds(5)), Timestamp.from(now.minusSeconds(2)),
+                Timestamp.from(now.minusSeconds(5)), Timestamp.from(now.minusSeconds(5))
+        );
+        assertThat(webhookSyncReconciler.reconcileOnce().completed()).isEqualTo(1);
+        mockMvc.perform(post("/v1/webhook-endpoints")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m2.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, key2)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"" + url2 + "\"}"))
+                .andExpect(status().isCreated())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers
+                        .header().string(PaymentController.IDEMPOTENT_REPLAYED_HEADER, "true"));
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM webhook_endpoints WHERE merchant_id = ?", Integer.class, m2.id())).isEqualTo(1);
+    }
+
+    private static String sha256Json(String canonicalJson) throws Exception {
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        return HexFormat.of().formatHex(md.digest(canonicalJson.getBytes(StandardCharsets.UTF_8)));
+    }
+
     private MerchantCreds bootstrapMerchant() throws Exception {
         MvcResult res = mockMvc.perform(post("/internal/merchants")
                         .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN)

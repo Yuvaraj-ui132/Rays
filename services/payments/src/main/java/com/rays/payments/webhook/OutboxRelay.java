@@ -88,8 +88,16 @@ public class OutboxRelay {
         int deadLetter = 0;
         int staleFenced = 0;
 
-        // Step 2 & 3: deliver strictly outside any DB transaction, then record with lease fencing.
-        for (OutboxRow row : claimed.rows()) {
+        // Step 2 & 3: deliver strictly outside any DB transaction, renewing leases for remaining items.
+        List<OutboxRow> rows = claimed.rows();
+        for (int i = 0; i < rows.size(); i++) {
+            OutboxRow row = rows.get(i);
+            List<UUID> remainingIds = rows.subList(i, rows.size()).stream().map(OutboxRow::id).toList();
+            if (!renewBatchLease(row.id(), remainingIds, leaseOwner)) {
+                staleFenced++;
+                continue;
+            }
+
             EnvelopeResult env = buildEnvelope(row);
             if (env.merchantId() == null) {
                 boolean updated = markDeadLetterIfOwned(row.id(), leaseOwner, row.retryCount() + 1, "missing_merchant_id");
@@ -219,6 +227,28 @@ public class OutboxRelay {
         }
 
         return new ClaimBatch(rows, slugsByMerchant);
+    }
+
+    boolean renewBatchLease(UUID currentId, List<UUID> remainingIds, String leaseOwner) {
+        if (remainingIds.isEmpty()) {
+            return false;
+        }
+        Instant now = Instant.now(clock);
+        Instant renewedUntil = now.plusMillis(leaseMs);
+        String placeholders = remainingIds.stream().map(x -> "?").collect(Collectors.joining(","));
+        List<Object> params = new ArrayList<>();
+        params.add(Timestamp.from(renewedUntil));
+        params.add(leaseOwner);
+        params.add(Timestamp.from(now));
+        params.addAll(remainingIds);
+        List<UUID> renewed = transactionTemplate.execute(status -> jdbcTemplate.query(
+                "UPDATE outbox_events SET locked_until = ? "
+                        + "WHERE status = 'PENDING' AND locked_by = ? AND locked_until > ? AND id IN (" + placeholders + ") "
+                        + "RETURNING id",
+                (rs, rowNum) -> rs.getObject("id", UUID.class),
+                params.toArray()
+        ));
+        return renewed != null && renewed.contains(currentId);
     }
 
     boolean markPublishedIfOwned(UUID id, String leaseOwner) {

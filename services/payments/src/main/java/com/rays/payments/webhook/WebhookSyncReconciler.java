@@ -12,9 +12,11 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.stream.Collectors;
 
 /**
  * Reconciles durable {@code webhook_sync_ops} rows whose lease expired (for example after a crash
@@ -107,7 +109,12 @@ public class WebhookSyncReconciler {
         int retried = 0;
         int failed = 0;
 
-        for (SyncOpRow op : ops) {
+        for (int i = 0; i < ops.size(); i++) {
+            SyncOpRow op = ops.get(i);
+            List<UUID> remainingIds = ops.subList(i, ops.size()).stream().map(SyncOpRow::id).toList();
+            if (!renewBatchLease(op.id(), remainingIds, leaseOwner)) {
+                continue;
+            }
             try {
                 if ("UPSERT".equals(op.opType())) {
                     HookmendClient.HookmendSource source =
@@ -141,6 +148,29 @@ public class WebhookSyncReconciler {
         log.info("Webhook sync reconcile claimed={} completed={} retried={} failed={}",
                 stats.claimed(), stats.completed(), stats.retried(), stats.failed());
         return stats;
+    }
+
+    boolean renewBatchLease(UUID currentId, List<UUID> remainingIds, String leaseOwner) {
+        if (remainingIds.isEmpty()) {
+            return false;
+        }
+        Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
+        Instant renewedUntil = now.plusMillis(leaseMs);
+        String placeholders = remainingIds.stream().map(x -> "?").collect(Collectors.joining(","));
+        List<Object> params = new ArrayList<>();
+        params.add(Timestamp.from(renewedUntil));
+        params.add(Timestamp.from(now));
+        params.add(leaseOwner);
+        params.add(Timestamp.from(now));
+        params.addAll(remainingIds);
+        List<UUID> renewed = transactionTemplate.execute(status -> jdbcTemplate.query(
+                "UPDATE webhook_sync_ops SET locked_until = ?, updated_at = ? "
+                        + "WHERE status = 'PENDING' AND locked_by = ? AND locked_until > ? AND id IN (" + placeholders + ") "
+                        + "RETURNING id",
+                (rs, rowNum) -> rs.getObject("id", UUID.class),
+                params.toArray()
+        ));
+        return renewed != null && renewed.contains(currentId);
     }
 
     private void markRetryIfOwned(UUID id, String leaseOwner, int retryCount, Instant nextAttempt, String error) {

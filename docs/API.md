@@ -85,6 +85,8 @@ Response (`202 Accepted`):
 }
 ```
 
+> **Retry & failure behavior:** `confirm` commits a durable `auth_dispatch_requests` row before calling the simulator outside any DB transaction. Even if a `confirm` call returns `503 PAYMENT_PROCESSOR_UNAVAILABLE`, the dispatch row remains `PENDING` and **is still retried automatically in the background** by `AuthDispatchWorker` — so the payment **may still authorize later** (and retrying with the same `Idempotency-Key` also works safely). Once `AUTH_DISPATCH_MAX_ATTEMPTS` is exhausted, the worker marks the dispatch `DEAD_LETTER` and transitions the payment from `created` to `failed` (`reason: "authorization_dispatch_exhausted"`) **even if the simulator actually received the request** (for example, if the response timed out or was lost and the callback has not arrived yet). Any subsequent late callback is recorded and ignored by `POST /internal/processor-events` without double-authorizing.
+
 ### Capture Payment — `POST /v1/payments/{id}/capture`
 
 Moves an `authorized` payment to `captured` by posting a single balanced `PAYMENT` journal to LedgerGuard `v1.0.1` (`Idempotency-Key` and `referenceId` set to `capture:<paymentId>`):

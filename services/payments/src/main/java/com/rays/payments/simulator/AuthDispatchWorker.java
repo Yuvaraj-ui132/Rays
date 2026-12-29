@@ -19,11 +19,13 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.stream.Collectors;
 
 /**
  * Durable, lease-based dispatcher for {@code auth_dispatch_requests}.
@@ -121,7 +123,14 @@ public class AuthDispatchWorker {
         int deadLetter = 0;
         int skipped = 0;
 
-        for (DispatchRow row : claimed) {
+        for (int i = 0; i < claimed.size(); i++) {
+            DispatchRow row = claimed.get(i);
+            List<UUID> remainingIds = claimed.subList(i, claimed.size()).stream()
+                    .map(DispatchRow::paymentId).toList();
+            if (!renewBatchLease(row.paymentId(), remainingIds, leaseOwner)) {
+                continue;
+            }
+
             // Skip simulator call if payment already moved out of 'created'.
             String currentStatus = jdbcTemplate.queryForObject(
                     "SELECT status FROM payments WHERE id = ?", String.class, row.paymentId());
@@ -155,6 +164,29 @@ public class AuthDispatchWorker {
         log.info("Auth dispatch batch claimed={} dispatched={} skipped={} retried={} deadLetter={}",
                 stats.claimed(), stats.dispatched(), stats.skipped(), stats.retried(), stats.deadLetter());
         return stats;
+    }
+
+    boolean renewBatchLease(UUID currentPaymentId, List<UUID> remainingPaymentIds, String leaseOwner) {
+        if (remainingPaymentIds.isEmpty()) {
+            return false;
+        }
+        Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
+        Instant renewedUntil = now.plusMillis(leaseMs);
+        String placeholders = remainingPaymentIds.stream().map(x -> "?").collect(Collectors.joining(","));
+        List<Object> params = new ArrayList<>();
+        params.add(Timestamp.from(renewedUntil));
+        params.add(Timestamp.from(now));
+        params.add(leaseOwner);
+        params.add(Timestamp.from(now));
+        params.addAll(remainingPaymentIds);
+        List<UUID> renewed = transactionTemplate.execute(status -> jdbcTemplate.query(
+                "UPDATE auth_dispatch_requests SET locked_until = ?, updated_at = ? "
+                        + "WHERE status = 'PENDING' AND locked_by = ? AND locked_until > ? AND payment_id IN (" + placeholders + ") "
+                        + "RETURNING payment_id",
+                (rs, rowNum) -> rs.getObject("payment_id", UUID.class),
+                params.toArray()
+        ));
+        return renewed != null && renewed.contains(currentPaymentId);
     }
 
     public boolean markDispatchedIfOwned(UUID paymentId, String leaseOwner) {
