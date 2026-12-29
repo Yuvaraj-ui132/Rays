@@ -128,6 +128,8 @@ class PoolExhaustionReproductionIT {
         registry.add("payments.hookmend.ingest-secret", () -> "pool-it-hookmend-ingest-secret-at-least-32");
         registry.add("payments.hookmend.read-timeout-ms", () -> 5000);
         registry.add("payments.outbox-relay.enabled", () -> false);
+        registry.add("payments.webhook-sync.enabled", () -> false);
+        registry.add("payments.auth-dispatch.enabled", () -> false);
         registry.add("payments.rate-limit.ip-per-minute", () -> 5000);
         registry.add("payments.rate-limit.key-per-minute", () -> 5000);
         registry.add("payments.rate-limit.callback-per-minute", () -> 5000);
