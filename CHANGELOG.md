@@ -5,6 +5,20 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 > **TEST MODE ONLY — FAKE MONEY.** Never use Rays with real card numbers, real bank accounts, or real funds.
 
+## [0.5.0] - 2026-12-29
+
+### Fixed
+- **Stop holding DB transactions open during outbound HTTP calls (`#17`, Flyway `V8`):**
+  - **`OutboxRelay`:** lease-based claim (`locked_by`, `locked_until`, `FOR UPDATE SKIP LOCKED`), HTTP send strictly outside any DB transaction using stable `outbox_events.id` delivery ID, and fenced conditional updates (`WHERE status = 'PENDING' AND locked_by = ?`).
+  - **Webhook register & delete (`WebhookEndpointService`, `WebhookSyncReconciler`):** all Hookmend upsert, delete, and schema provisioning calls run outside DB transactions with per-merchant monotonic `sync_version` and durable `webhook_sync_ops` intent rows (reconciled automatically after crashes or transient failures).
+  - **Confirm & checkout start (`PaymentApiService.confirmPayment`, `CheckoutInternalService.startPayment`, `AuthDispatchWorker`):** commit durable `auth_dispatch_requests` row (`payment_id` PK) first, then call the simulator outside any DB transaction. Failed confirms (`503`) release the uncommitted idempotency reservation and are still retried automatically in the background; exhausted retries transition `created` → `failed` (`authorization_dispatch_exhausted`) even if the simulator received the request. Late/duplicate callbacks are ignored without double-authorizing.
+  - **Idempotency crash-window resume (`IdempotencyHelper`):** added `in_progress_until` lease on `idempotency_keys` and `idempotency_key_row_id` on `webhook_sync_ops` so crashed multi-phase requests resume safely with the same key and request hash after lease expiry; different hashes always return `422 IDEMPOTENCY_KEY_REUSED`.
+  - **Linearizable batch lease renewal:** `OutboxRelay`, `AuthDispatchWorker`, and `WebhookSyncReconciler` renew remaining unstarted items before each item (`WHERE locked_by = ? AND locked_until > ?`); `WebhookSyncReconciler` defers schema provisioning past the leased op loop.
+
+### Docs
+- Added [docs/CAPTURE-REFUND-PLAN.md](./docs/CAPTURE-REFUND-PLAN.md) (plan only, no code) covering non-transactional capture, auto-capture, and refund plus verified LedgerGuard `idempotency_keys` behavior.
+- Documented confirm background retry and exhausted-retry failure semantics in `docs/API.md`, `docs/DESIGN.md`, and `docs/SIMULATOR.md`.
+
 ## [0.4.0] - 2026-12-28
 
 ### Breaking Changes
