@@ -14,6 +14,8 @@ public class PaymentsProperties {
     private Hookmend hookmend = new Hookmend();
     private Webhooks webhooks = new Webhooks();
     private OutboxRelayProps outboxRelay = new OutboxRelayProps();
+    private WebhookSyncProps webhookSync = new WebhookSyncProps();
+    private AuthDispatchProps authDispatch = new AuthDispatchProps();
     private RateLimit rateLimit = new RateLimit();
     private Idempotency idempotency = new Idempotency();
 
@@ -87,6 +89,22 @@ public class PaymentsProperties {
 
     public void setOutboxRelay(OutboxRelayProps outboxRelay) {
         this.outboxRelay = outboxRelay;
+    }
+
+    public WebhookSyncProps getWebhookSync() {
+        return webhookSync;
+    }
+
+    public void setWebhookSync(WebhookSyncProps webhookSync) {
+        this.webhookSync = webhookSync;
+    }
+
+    public AuthDispatchProps getAuthDispatch() {
+        return authDispatch;
+    }
+
+    public void setAuthDispatch(AuthDispatchProps authDispatch) {
+        this.authDispatch = authDispatch;
     }
 
     public RateLimit getRateLimit() {
@@ -271,6 +289,7 @@ public class PaymentsProperties {
         private int maxAttempts = 10;
         private long backoffBaseMs = 500L;
         private long backoffMaxMs = 30_000L;
+        private long leaseMs = 30_000L;
 
         public boolean isEnabled() {
             return enabled;
@@ -318,6 +337,146 @@ public class PaymentsProperties {
 
         public void setBackoffMaxMs(long backoffMaxMs) {
             this.backoffMaxMs = backoffMaxMs;
+        }
+
+        public long getLeaseMs() {
+            return leaseMs;
+        }
+
+        public void setLeaseMs(long leaseMs) {
+            this.leaseMs = leaseMs;
+        }
+    }
+
+    public static class WebhookSyncProps {
+        private boolean enabled = true;
+        private long intervalMs = 1000L;
+        private int batchSize = 10;
+        private int maxAttempts = 10;
+        private long backoffBaseMs = 500L;
+        private long backoffMaxMs = 30_000L;
+        private long leaseMs = 30_000L;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public long getIntervalMs() {
+            return intervalMs;
+        }
+
+        public void setIntervalMs(long intervalMs) {
+            this.intervalMs = intervalMs;
+        }
+
+        public int getBatchSize() {
+            return batchSize;
+        }
+
+        public void setBatchSize(int batchSize) {
+            this.batchSize = batchSize;
+        }
+
+        public int getMaxAttempts() {
+            return maxAttempts;
+        }
+
+        public void setMaxAttempts(int maxAttempts) {
+            this.maxAttempts = maxAttempts;
+        }
+
+        public long getBackoffBaseMs() {
+            return backoffBaseMs;
+        }
+
+        public void setBackoffBaseMs(long backoffBaseMs) {
+            this.backoffBaseMs = backoffBaseMs;
+        }
+
+        public long getBackoffMaxMs() {
+            return backoffMaxMs;
+        }
+
+        public void setBackoffMaxMs(long backoffMaxMs) {
+            this.backoffMaxMs = backoffMaxMs;
+        }
+
+        public long getLeaseMs() {
+            return leaseMs;
+        }
+
+        public void setLeaseMs(long leaseMs) {
+            this.leaseMs = leaseMs;
+        }
+    }
+
+    public static class AuthDispatchProps {
+        private boolean enabled = true;
+        private long intervalMs = 1000L;
+        private int batchSize = 25;
+        private int maxAttempts = 10;
+        private long backoffBaseMs = 500L;
+        private long backoffMaxMs = 30_000L;
+        private long leaseMs = 30_000L;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public long getIntervalMs() {
+            return intervalMs;
+        }
+
+        public void setIntervalMs(long intervalMs) {
+            this.intervalMs = intervalMs;
+        }
+
+        public int getBatchSize() {
+            return batchSize;
+        }
+
+        public void setBatchSize(int batchSize) {
+            this.batchSize = batchSize;
+        }
+
+        public int getMaxAttempts() {
+            return maxAttempts;
+        }
+
+        public void setMaxAttempts(int maxAttempts) {
+            this.maxAttempts = maxAttempts;
+        }
+
+        public long getBackoffBaseMs() {
+            return backoffBaseMs;
+        }
+
+        public void setBackoffBaseMs(long backoffBaseMs) {
+            this.backoffBaseMs = backoffBaseMs;
+        }
+
+        public long getBackoffMaxMs() {
+            return backoffMaxMs;
+        }
+
+        public void setBackoffMaxMs(long backoffMaxMs) {
+            this.backoffMaxMs = backoffMaxMs;
+        }
+
+        public long getLeaseMs() {
+            return leaseMs;
+        }
+
+        public void setLeaseMs(long leaseMs) {
+            this.leaseMs = leaseMs;
         }
     }
 
