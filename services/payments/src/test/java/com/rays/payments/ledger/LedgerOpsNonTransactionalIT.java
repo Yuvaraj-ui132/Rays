@@ -693,6 +693,7 @@ class LedgerOpsNonTransactionalIT {
                 send(exchange, ov, "{\"code\":\"stub_approve_err\"}", RETRY_AFTER_HEADER);
                 return;
             }
+            String[] parts = path.split("/");
             UUID reqId = UUID.fromString(parts[4]);
             UUID origJournal = REV_REQ_BY_JOURNAL.entrySet().stream()
                     .filter(e -> reqId.equals(e.getValue()))
