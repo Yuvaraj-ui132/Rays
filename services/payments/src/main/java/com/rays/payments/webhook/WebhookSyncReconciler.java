@@ -108,11 +108,14 @@ public class WebhookSyncReconciler {
         int completed = 0;
         int retried = 0;
         int failed = 0;
+        int staleFenced = 0;
+        List<SchemaTask> schemaTasks = new ArrayList<>();
 
         for (int i = 0; i < ops.size(); i++) {
             SyncOpRow op = ops.get(i);
             List<UUID> remainingIds = ops.subList(i, ops.size()).stream().map(SyncOpRow::id).toList();
             if (!renewBatchLease(op.id(), remainingIds, leaseOwner)) {
+                staleFenced++;
                 continue;
             }
             try {
@@ -122,8 +125,9 @@ public class WebhookSyncReconciler {
                     UUID appliedEndpointId = webhookEndpointService.completeUpsertOp(op.id(), leaseOwner, op.merchantId(),
                             op.syncVersion(), op.url(), source);
                     if (appliedEndpointId != null) {
-                        // Schema provisioning strictly outside any DB transaction.
-                        webhookEndpointService.provisionAndRecordSchemas(appliedEndpointId, source.id());
+                        // Defer schema provisioning until after the leased op loop so slow schema calls
+                        // cannot expire leases on remaining unstarted ops in the batch.
+                        schemaTasks.add(new SchemaTask(appliedEndpointId, source.id()));
                     }
                 } else {
                     hookmendClient.deactivateSource(op.hookmendSourceId());
@@ -144,9 +148,17 @@ public class WebhookSyncReconciler {
             }
         }
 
+        // Provision schemas strictly outside any DB transaction and outside the op lease loop.
+        for (SchemaTask task : schemaTasks) {
+            webhookEndpointService.provisionAndRecordSchemas(task.endpointId(), task.sourceId());
+        }
+
+        if (staleFenced > 0) {
+            log.warn("Webhook sync reconcile fenced stale lease updates count={}", staleFenced);
+        }
         ReconcileStats stats = new ReconcileStats(ops.size(), completed, retried, failed);
-        log.info("Webhook sync reconcile claimed={} completed={} retried={} failed={}",
-                stats.claimed(), stats.completed(), stats.retried(), stats.failed());
+        log.info("Webhook sync reconcile claimed={} completed={} retried={} failed={} fenced={}",
+                stats.claimed(), stats.completed(), stats.retried(), stats.failed(), staleFenced);
         return stats;
     }
 
@@ -199,6 +211,9 @@ public class WebhookSyncReconciler {
                 Timestamp.from(Instant.now(clock).truncatedTo(ChronoUnit.MICROS)),
                 id, leaseOwner
         ));
+    }
+
+    private record SchemaTask(UUID endpointId, String sourceId) {
     }
 
     private record SyncOpRow(
