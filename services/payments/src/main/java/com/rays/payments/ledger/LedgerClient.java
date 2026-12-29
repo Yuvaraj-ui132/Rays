@@ -17,17 +17,24 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 /**
- * REST client for LedgerGuard v1.0.1 using Java 21 {@link HttpClient}.
- * Uses short-lived least-privilege HS256 JWTs, strict timeouts, and no automatic retries.
+ * REST client for LedgerGuard v1.0.x using Java 21 {@link HttpClient}.
+ * Uses short-lived least-privilege HS256 JWTs, strict timeouts, and no blind retries inside HTTP calls.
+ * Surfaces structured {@link LedgerCallException} classifications ({@code retryable}, {@code needsReview},
+ * {@code retryAfterMs}) for durable {@code ledger_ops} orchestration.
  * Never logs secrets, tokens, or ledger response bodies.
  */
 @Component
@@ -40,12 +47,14 @@ public class LedgerClient {
     private static final List<String> ROLE_SANDBOX_APPROVER = List.of("OPS_CHECKER", "SENIOR_CHECKER");
     private static final int PAGE_SIZE = 100;
     private static final int MAX_PAGES = 100;
+    private static final long MAX_RETRY_AFTER_MS = 300_000L;
 
     private final String baseUrl;
     private final Duration readTimeout;
     private final HttpClient httpClient;
     private final LedgerJwtSigner jwtSigner;
     private final ObjectMapper objectMapper;
+    private final Clock clock = Clock.systemUTC();
 
     public LedgerClient(
             PaymentsProperties properties,
@@ -77,7 +86,7 @@ public class LedgerClient {
         if (response.statusCode() == 409) {
             throw new LedgerConflictException();
         }
-        throw mapError(response);
+        throw mapError(response, false);
     }
 
     public Optional<LedgerAccount> findAccountByCode(String code) {
@@ -86,7 +95,7 @@ public class LedgerClient {
             HttpResponse<String> response = send(
                     "GET", "/api/v1/accounts?page=" + page + "&size=" + PAGE_SIZE, token, null, null);
             if (response.statusCode() != 200) {
-                throw mapError(response);
+                throw mapError(response, false);
             }
             JsonNode root = parseJson(response.body());
             JsonNode content = root.get("content");
@@ -111,11 +120,12 @@ public class LedgerClient {
         if (response.statusCode() == 200) {
             return parseAccount(parseJson(response.body()));
         }
-        throw mapError(response);
+        throw mapError(response, false);
     }
 
     /**
      * Posts a single balanced PAYMENT journal (2 legs when fee == 0, 3 legs when fee > 0).
+     * Uses the exact saved snapshot values from {@code ledger_ops}.
      */
     public UUID postCaptureJournal(
             UUID paymentId,
@@ -125,69 +135,100 @@ public class LedgerClient {
             long amountPaise,
             long feePaise) {
         String key = "capture:" + paymentId;
-        long netPaise = amountPaise - feePaise;
+        return postCaptureJournal(
+                key, clearingAccountId, merchantAccountId, feesAccountId,
+                amountPaise, feePaise, "INR", "Rayspay capture " + paymentId
+        );
+    }
+
+    public UUID postCaptureJournal(
+            String ledgerIdempotencyKey,
+            UUID clearingAccountId,
+            UUID merchantAccountId,
+            UUID feesAccountId,
+            long totalPaise,
+            long feePaise,
+            String currency,
+            String description) {
+        long netPaise = totalPaise - feePaise;
 
         List<Map<String, Object>> postings = new ArrayList<>(3);
-        postings.add(posting(clearingAccountId, "DEBIT", amountPaise));
-        postings.add(posting(merchantAccountId, "CREDIT", netPaise));
+        postings.add(posting(clearingAccountId, "DEBIT", totalPaise, currency));
+        postings.add(posting(merchantAccountId, "CREDIT", netPaise, currency));
         if (feePaise > 0) {
-            postings.add(posting(feesAccountId, "CREDIT", feePaise));
+            postings.add(posting(feesAccountId, "CREDIT", feePaise, currency));
         }
 
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("referenceId", key);
-        body.put("description", "Rayspay capture " + paymentId);
+        body.put("referenceId", ledgerIdempotencyKey);
+        body.put("description", description);
         body.put("entryType", "PAYMENT");
-        body.put("currency", "INR");
+        body.put("currency", currency);
         body.put("postings", postings);
 
         String token = jwtSigner.mintToken(LedgerJwtSigner.PAYMENTS_IDENTITY, ROLE_INGESTION);
-        HttpResponse<String> response = send("POST", "/api/v1/journals", token, key, objectMapper.writeValueAsString(body));
+        HttpResponse<String> response = send(
+                "POST", "/api/v1/journals", token, ledgerIdempotencyKey, objectMapper.writeValueAsString(body));
         if (response.statusCode() == 201) {
             JsonNode json = parseJson(response.body());
             return UUID.fromString(json.get("journalEntryId").asString());
         }
-        throw mapError(response);
+        // Any 409 on capture journal posting is unexpected (no by-reference lookup in PR 2) -> NEEDS_REVIEW.
+        throw mapError(response, false);
     }
 
     /**
-     * Executes LedgerGuard's two-step reversal workflow safely and idempotently.
-     * Step 1 uses {@code rayspay-payments} (OPS_MAKER); Step 2 uses {@code rayspay-sandbox-approver}
-     * (OPS_CHECKER + SENIOR_CHECKER) as a sandbox simplification.
+     * Executes LedgerGuard's two-step reversal workflow using exact saved values from {@code ledger_ops}.
+     * Checkpoints {@code reversalRequestId} via {@code onReversalRequestCreated} immediately after Step 1
+     * so retries skip Step 1 and approve the exact same request. Any permanent error after a reversal
+     * request exists is marked {@code needsReview = true}.
      */
     public UUID reverseJournal(UUID paymentId, UUID captureJournalId) {
-        String reason = "refund:" + paymentId;
-        String approvalIdempotencyKey = "refund:" + paymentId;
+        String key = "refund:" + paymentId;
+        return reverseJournal(captureJournalId, key, key, null, ignored -> {});
+    }
 
-        UUID requestId = null;
-        String makerToken = jwtSigner.mintToken(LedgerJwtSigner.PAYMENTS_IDENTITY, ROLE_OPS_MAKER);
-        String reqBody = objectMapper.writeValueAsString(Map.of("reason", reason));
-        HttpResponse<String> reqResp = send(
-                "POST", "/api/v1/journals/" + captureJournalId + "/reversal-requests", makerToken, null, reqBody);
+    public UUID reverseJournal(
+            UUID captureJournalId,
+            String ledgerIdempotencyKey,
+            String reason,
+            UUID existingReversalRequestId,
+            Consumer<UUID> onReversalRequestCreated) {
+        UUID requestId = existingReversalRequestId;
 
-        if (reqResp.statusCode() == 201) {
-            requestId = UUID.fromString(parseJson(reqResp.body()).get("id").asString());
-        } else if (reqResp.statusCode() == 409) {
-            Optional<UUID> pendingId = findReversalRequestByJournal(captureJournalId, "PENDING", false);
-            if (pendingId.isPresent()) {
-                requestId = pendingId.get();
-            } else {
-                Optional<UUID> approvedJournalId = findReversalRequestByJournal(captureJournalId, "APPROVED", true);
-                if (approvedJournalId.isPresent()) {
-                    return approvedJournalId.get();
+        if (requestId == null) {
+            String makerToken = jwtSigner.mintToken(LedgerJwtSigner.PAYMENTS_IDENTITY, ROLE_OPS_MAKER);
+            String reqBody = objectMapper.writeValueAsString(Map.of("reason", reason));
+            HttpResponse<String> reqResp = send(
+                    "POST", "/api/v1/journals/" + captureJournalId + "/reversal-requests", makerToken, null, reqBody);
+
+            if (reqResp.statusCode() == 201) {
+                requestId = UUID.fromString(parseJson(reqResp.body()).get("id").asString());
+                onReversalRequestCreated.accept(requestId);
+            } else if (reqResp.statusCode() == 409) {
+                Optional<UUID> pendingId = findReversalRequestByJournal(captureJournalId, "PENDING", false);
+                if (pendingId.isPresent()) {
+                    requestId = pendingId.get();
+                    onReversalRequestCreated.accept(requestId);
+                } else {
+                    Optional<UUID> approvedJournalId = findReversalRequestByJournal(captureJournalId, "APPROVED", true);
+                    if (approvedJournalId.isPresent()) {
+                        return approvedJournalId.get();
+                    }
+                    throw mapError(reqResp, true);
                 }
-                throw mapError(reqResp);
+            } else {
+                throw mapError(reqResp, false);
             }
-        } else {
-            throw mapError(reqResp);
         }
 
+        // Step 2: reversal request now exists — any permanent error or unresolved 409 MUST go to NEEDS_REVIEW.
         String approverToken = jwtSigner.mintToken(LedgerJwtSigner.SANDBOX_APPROVER_IDENTITY, ROLE_SANDBOX_APPROVER);
         HttpResponse<String> approveResp = send(
                 "POST",
                 "/api/v1/reversal-requests/" + requestId + "/approve",
                 approverToken,
-                approvalIdempotencyKey,
+                ledgerIdempotencyKey,
                 null
         );
 
@@ -200,7 +241,7 @@ public class LedgerClient {
                 return approvedJournalId.get();
             }
         }
-        throw mapError(approveResp);
+        throw mapError(approveResp, true);
     }
 
     private Optional<UUID> findReversalRequestByJournal(
@@ -217,7 +258,7 @@ public class LedgerClient {
                     null
             );
             if (response.statusCode() != 200) {
-                throw mapError(response);
+                throw mapError(response, true);
             }
             JsonNode root = parseJson(response.body());
             JsonNode content = root.get("content");
@@ -269,29 +310,76 @@ public class LedgerClient {
             return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
         } catch (HttpTimeoutException ex) {
             log.warn("Ledger request timed out method={} path={}", method, path);
-            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "PAYMENT_LEDGER_UNAVAILABLE",
-                    "Ledger service timed out");
+            throw new LedgerCallException(HttpStatus.SERVICE_UNAVAILABLE, "PAYMENT_LEDGER_UNAVAILABLE",
+                    "Ledger service timed out", true, false, 0, null, "timeout");
         } catch (IOException ex) {
             log.warn("Ledger request failed due to IO error method={} path={}", method, path);
-            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "PAYMENT_LEDGER_UNAVAILABLE",
-                    "Ledger service unavailable");
+            throw new LedgerCallException(HttpStatus.SERVICE_UNAVAILABLE, "PAYMENT_LEDGER_UNAVAILABLE",
+                    "Ledger service unavailable", true, false, 0, null, "io_error");
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "PAYMENT_LEDGER_UNAVAILABLE",
-                    "Ledger request interrupted");
+            throw new LedgerCallException(HttpStatus.SERVICE_UNAVAILABLE, "PAYMENT_LEDGER_UNAVAILABLE",
+                    "Ledger request interrupted", true, false, 0, null, "interrupted");
         }
     }
 
-    private ApiException mapError(HttpResponse<String> response) {
+    private LedgerCallException mapError(HttpResponse<String> response, boolean afterReversalRequestExists) {
         int status = response.statusCode();
         String errorCode = extractErrorCode(response.body());
+        Long retryAfterMs = parseRetryAfterMs(response.headers().firstValue("Retry-After").orElse(null));
         log.warn("Ledger returned non-success status={} errorCode={}", status, errorCode);
-        if (status >= 500) {
-            return new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "PAYMENT_LEDGER_UNAVAILABLE",
-                    "Ledger service unavailable");
+
+        boolean retryable = status == 408 || status == 429 || status >= 500;
+        if (retryable) {
+            return new LedgerCallException(
+                    HttpStatus.SERVICE_UNAVAILABLE,
+                    "PAYMENT_LEDGER_UNAVAILABLE",
+                    "Ledger service unavailable",
+                    true,
+                    false,
+                    status,
+                    retryAfterMs,
+                    "http_" + status + (errorCode.equals("unknown") ? "" : ":" + errorCode)
+            );
         }
-        return new ApiException(HttpStatus.BAD_GATEWAY, "PAYMENT_LEDGER_REJECTED",
-                "Ledger rejected the request");
+
+        boolean needsReview = status == 409 || afterReversalRequestExists;
+        return new LedgerCallException(
+                HttpStatus.BAD_GATEWAY,
+                "PAYMENT_LEDGER_REJECTED",
+                "Ledger rejected the request",
+                false,
+                needsReview,
+                status,
+                null,
+                "http_" + status + (errorCode.equals("unknown") ? "" : ":" + errorCode)
+        );
+    }
+
+    Long parseRetryAfterMs(String rawHeader) {
+        if (rawHeader == null || rawHeader.isBlank()) {
+            return null;
+        }
+        String trimmed = rawHeader.trim();
+        try {
+            long seconds = Long.parseLong(trimmed);
+            if (seconds < 0) {
+                return null;
+            }
+            return Math.min(MAX_RETRY_AFTER_MS, Math.multiplyExact(seconds, 1000L));
+        } catch (NumberFormatException | ArithmeticException ignored) {
+            // Try HTTP-date format
+        }
+        try {
+            Instant target = Instant.from(DateTimeFormatter.RFC_1123_DATE_TIME.parse(trimmed));
+            long deltaMs = Duration.between(Instant.now(clock), target).toMillis();
+            if (deltaMs <= 0) {
+                return 0L;
+            }
+            return Math.min(MAX_RETRY_AFTER_MS, deltaMs);
+        } catch (DateTimeParseException ignored) {
+            return null;
+        }
     }
 
     private String extractErrorCode(String body) {
@@ -324,17 +412,17 @@ public class LedgerClient {
         try {
             return objectMapper.readTree(body);
         } catch (RuntimeException ex) {
-            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "PAYMENT_LEDGER_UNAVAILABLE",
-                    "Invalid response from ledger service");
+            throw new LedgerCallException(HttpStatus.SERVICE_UNAVAILABLE, "PAYMENT_LEDGER_UNAVAILABLE",
+                    "Invalid response from ledger service", true, false, 0, null, "invalid_json");
         }
     }
 
-    private static Map<String, Object> posting(UUID accountId, String direction, long amountPaise) {
+    private static Map<String, Object> posting(UUID accountId, String direction, long amountPaise, String currency) {
         Map<String, Object> p = new LinkedHashMap<>();
         p.put("accountId", accountId);
         p.put("direction", direction);
         p.put("amountPaise", amountPaise);
-        p.put("currency", "INR");
+        p.put("currency", currency);
         return p;
     }
 
@@ -349,6 +437,51 @@ public class LedgerClient {
     }
 
     public record LedgerAccount(UUID id, String code, String accountType, String currency, long balancePaise) {
+    }
+
+    public static class LedgerCallException extends ApiException {
+        private final boolean retryable;
+        private final boolean needsReview;
+        private final int httpStatus;
+        private final Long retryAfterMs;
+        private final String detailCode;
+
+        public LedgerCallException(
+                HttpStatus status,
+                String code,
+                String message,
+                boolean retryable,
+                boolean needsReview,
+                int httpStatus,
+                Long retryAfterMs,
+                String detailCode) {
+            super(status, code, message);
+            this.retryable = retryable;
+            this.needsReview = needsReview;
+            this.httpStatus = httpStatus;
+            this.retryAfterMs = retryAfterMs;
+            this.detailCode = detailCode;
+        }
+
+        public boolean isRetryable() {
+            return retryable;
+        }
+
+        public boolean isNeedsReview() {
+            return needsReview;
+        }
+
+        public int getHttpStatus() {
+            return httpStatus;
+        }
+
+        public Long getRetryAfterMs() {
+            return retryAfterMs;
+        }
+
+        public String getDetailCode() {
+            return detailCode;
+        }
     }
 
     static class LedgerConflictException extends RuntimeException {

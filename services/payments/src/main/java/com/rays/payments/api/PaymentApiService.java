@@ -6,15 +6,13 @@ import com.rays.payments.domain.PaymentRepository;
 import com.rays.payments.domain.PaymentStateMachine;
 import com.rays.payments.domain.PaymentStatus;
 import com.rays.payments.ledger.FeeCalculator;
-import com.rays.payments.ledger.LedgerAccountManager;
-import com.rays.payments.ledger.LedgerClient;
+import com.rays.payments.ledger.LedgerOpService;
 import com.rays.payments.simulator.AuthDispatchWorker;
 import com.rays.payments.simulator.SimulatorClient;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
@@ -48,8 +46,7 @@ public class PaymentApiService {
     private final IdempotencyHelper idempotencyHelper;
     private final PaymentRepository paymentRepository;
     private final PaymentStateMachine paymentStateMachine;
-    private final LedgerAccountManager ledgerAccountManager;
-    private final LedgerClient ledgerClient;
+    private final LedgerOpService ledgerOpService;
     private final SimulatorClient simulatorClient;
     private final AuthDispatchWorker authDispatchWorker;
     private final Clock clock = Clock.systemUTC();
@@ -61,8 +58,7 @@ public class PaymentApiService {
             IdempotencyHelper idempotencyHelper,
             PaymentRepository paymentRepository,
             PaymentStateMachine paymentStateMachine,
-            LedgerAccountManager ledgerAccountManager,
-            LedgerClient ledgerClient,
+            LedgerOpService ledgerOpService,
             SimulatorClient simulatorClient,
             AuthDispatchWorker authDispatchWorker) {
         this.jdbcTemplate = jdbcTemplate;
@@ -71,8 +67,7 @@ public class PaymentApiService {
         this.idempotencyHelper = idempotencyHelper;
         this.paymentRepository = paymentRepository;
         this.paymentStateMachine = paymentStateMachine;
-        this.ledgerAccountManager = ledgerAccountManager;
-        this.ledgerClient = ledgerClient;
+        this.ledgerOpService = ledgerOpService;
         this.simulatorClient = simulatorClient;
         this.authDispatchWorker = authDispatchWorker;
     }
@@ -342,198 +337,275 @@ public class PaymentApiService {
     ) {
     }
 
-    @Transactional
+    /**
+     * Captures an authorized payment using a durable {@code ledger_ops} row so LedgerGuard HTTP
+     * calls run strictly outside any database transaction. A {@code 503} response means the
+     * operation remains {@code PENDING} and may still complete in the background.
+     */
     public CreatePaymentResult capturePayment(
             UUID merchantId,
             UUID paymentId,
             String idempotencyKey) {
-        Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
-        Map<String, Object> canonical = new LinkedHashMap<>();
-        canonical.put("method", "POST");
-        canonical.put("path", "/v1/payments/" + paymentId + "/capture");
-        String requestHash = idempotencyHelper.hashCanonical(canonical);
-
-        IdempotencyHelper.Reservation reservation =
-                idempotencyHelper.reserveOrReplay(merchantId, idempotencyKey, requestHash, now);
-        if (reservation.isReplay()) {
-            return new CreatePaymentResult(
-                    reservation.replay().status(), reservation.replay().bodyJson(), true);
-        }
-
-        PaymentEntity payment = lockMerchantPaymentOr404(merchantId, paymentId);
-        if (payment.getStatus() != PaymentStatus.AUTHORIZED) {
-            throw new ApiException(HttpStatus.CONFLICT, "INVALID_PAYMENT_STATE",
-                    "Only authorized payments can be captured");
-        }
-
-        CaptureOutcome outcome = executeCapture(payment, "merchant:" + merchantId, "Payment captured");
-
-        CaptureResponse response = new CaptureResponse(
-                paymentId,
-                PaymentStatus.CAPTURED.dbValue(),
-                outcome.breakdown().amountPaise(),
-                outcome.breakdown().feePaise(),
-                outcome.breakdown().netToMerchantPaise(),
-                payment.getCurrency().trim(),
-                payment.getMerchantReference(),
-                outcome.captureJournalId(),
-                payment.getUpdatedAt(),
-                outcome.breakdown().totalPaise(),
-                outcome.breakdown().netToMerchantPaise(),
-                outcome.breakdown().feePayer()
+        return executeLedgerApiOp(
+                merchantId, paymentId, idempotencyKey,
+                LedgerOpService.OP_CAPTURE, "/capture", HttpStatus.OK.value(),
+                "merchant:" + merchantId, "Payment captured", "capture:" + paymentId
         );
-        String responseJson = objectMapper.writeValueAsString(response);
-        idempotencyHelper.storeResponse(reservation.keyRowId(), HttpStatus.OK.value(), responseJson);
-
-        return new CreatePaymentResult(HttpStatus.OK.value(), responseJson, false);
     }
 
     /**
-     * Attempts automatic capture for a checkout payment in a fresh transaction after the
-     * {@code authorized} callback has committed. Reuses the exact same capture logic and
-     * deterministic LedgerGuard idempotency key {@code capture:<paymentId>}.
+     * Attempts automatic capture for a checkout payment using the durable {@code ledger_ops}
+     * path strictly outside any DB transaction.
      */
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
     public boolean autoCapturePayment(UUID paymentId) {
-        PaymentEntity payment = paymentRepository.findByIdForUpdate(paymentId).orElse(null);
-        if (payment == null || payment.getStatus() != PaymentStatus.AUTHORIZED) {
+        String leaseOwner = "auto-cap-" + UUID.randomUUID();
+        Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
+        Instant leaseUntil = now.plusMillis(ledgerOpService.getLeaseMs());
+
+        LedgerOpService.LedgerOpRow op = transactionTemplate.execute(status -> {
+            PaymentEntity payment = paymentRepository.findByIdForUpdate(paymentId).orElse(null);
+            if (payment == null || !"automatic".equals(payment.getCaptureMode())) {
+                return null;
+            }
+            List<LedgerOpService.LedgerOpRow> blocking = jdbcTemplate.query(
+                    """
+                    SELECT * FROM ledger_ops
+                    WHERE payment_id = ? AND status IN ('PENDING', 'NEEDS_REVIEW')
+                    FOR UPDATE
+                    """,
+                    LedgerOpService::mapRow,
+                    paymentId
+            );
+            if (!blocking.isEmpty()) {
+                LedgerOpService.LedgerOpRow existing = blocking.getFirst();
+                if (!LedgerOpService.OP_CAPTURE.equals(existing.opType())
+                        || !LedgerOpService.STATUS_PENDING.equals(existing.status())
+                        || (existing.lockedUntil() != null && existing.lockedUntil().isAfter(now))) {
+                    return null;
+                }
+                return reclaimLedgerOp(existing.id(), leaseOwner, leaseUntil, now);
+            }
+            if (payment.getStatus() != PaymentStatus.AUTHORIZED) {
+                return null;
+            }
+            FeeCalculator.FeeBreakdown breakdown =
+                    FeeCalculator.calculateBreakdown(payment.getAmountPaise(), payment.getFeePayer());
+            UUID opId = UUID.randomUUID();
+            jdbcTemplate.update(
+                    """
+                    INSERT INTO ledger_ops (
+                        id, payment_id, idempotency_key_row_id, op_type, status, actor, reason,
+                        ledger_idempotency_key, amount_paise, fee_paise, total_paise, net_to_merchant_paise,
+                        fee_payer, currency, retry_count, max_attempts, next_attempt_at,
+                        locked_by, locked_until, created_at, updated_at
+                    )
+                    VALUES (?, ?, NULL, 'CAPTURE', 'PENDING', 'system:auto-capture', 'Checkout payment auto-captured',
+                            ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+                    """,
+                    opId, paymentId, "capture:" + paymentId,
+                    breakdown.amountPaise(), breakdown.feePaise(), breakdown.totalPaise(), breakdown.netToMerchantPaise(),
+                    breakdown.feePayer(), payment.getCurrency().trim(),
+                    ledgerOpService.getDefaultMaxAttempts(), Timestamp.from(now),
+                    leaseOwner, Timestamp.from(leaseUntil), Timestamp.from(now), Timestamp.from(now)
+            );
+            return jdbcTemplate.queryForObject("SELECT * FROM ledger_ops WHERE id = ?", LedgerOpService::mapRow, opId);
+        });
+
+        if (op == null) {
             return false;
         }
-        if (!"automatic".equals(payment.getCaptureMode())) {
-            return false;
-        }
-        executeCapture(payment, "system:auto-capture", "Checkout payment auto-captured");
-        return true;
+        return ledgerOpService.executeLeasedOp(op, leaseOwner, null) != null;
     }
 
-    private CaptureOutcome executeCapture(PaymentEntity payment, String actor, String reason) {
-        UUID paymentId = payment.getId();
-        UUID merchantId = payment.getMerchantId();
-        FeeCalculator.FeeBreakdown breakdown =
-                FeeCalculator.calculateBreakdown(payment.getAmountPaise(), payment.getFeePayer());
-
-        LedgerAccountManager.GlobalAccounts globals = ledgerAccountManager.getOrEnsureGlobalAccounts();
-        UUID merchantAccountId = ledgerAccountManager.ensureMerchantAccount(merchantId);
-
-        UUID captureJournalId = ledgerClient.postCaptureJournal(
-                paymentId,
-                globals.clearingAccountId(),
-                merchantAccountId,
-                globals.feesAccountId(),
-                breakdown.totalPaise(),
-                breakdown.feePaise()
-        );
-
-        payment.setLedgerCaptureJournalId(captureJournalId);
-        paymentStateMachine.transition(payment, PaymentStatus.CAPTURED, actor, reason);
-
-        jdbcTemplate.update(
-                """
-                UPDATE checkout_sessions
-                SET status = 'completed', updated_at = ?
-                WHERE payment_id = ? AND status = 'open'
-                """,
-                Timestamp.from(payment.getUpdatedAt()),
-                paymentId
-        );
-
-        UUID eventId = UUID.randomUUID();
-        Map<String, Object> outboxPayload = new LinkedHashMap<>();
-        outboxPayload.put("eventId", eventId);
-        outboxPayload.put("paymentId", paymentId);
-        outboxPayload.put("merchantId", merchantId);
-        outboxPayload.put("amountPaise", breakdown.amountPaise());
-        outboxPayload.put("feePaise", breakdown.feePaise());
-        outboxPayload.put("netPaise", breakdown.netToMerchantPaise());
-        outboxPayload.put("totalPaise", breakdown.totalPaise());
-        outboxPayload.put("netToMerchantPaise", breakdown.netToMerchantPaise());
-        outboxPayload.put("feePayer", breakdown.feePayer());
-        outboxPayload.put("currency", payment.getCurrency().trim());
-        outboxPayload.put("status", PaymentStatus.CAPTURED.dbValue());
-        outboxPayload.put("ledgerCaptureJournalId", captureJournalId);
-        outboxPayload.put("occurredAt", payment.getUpdatedAt());
-        outboxPayload.put("createdAt", payment.getUpdatedAt());
-        insertOutboxEvent(eventId, paymentId, "payment.captured", outboxPayload, payment.getUpdatedAt());
-
-        return new CaptureOutcome(breakdown, captureJournalId);
-    }
-
-    private record CaptureOutcome(FeeCalculator.FeeBreakdown breakdown, UUID captureJournalId) {
-    }
-
-    @Transactional
+    /**
+     * Refunds a captured payment in full using a durable {@code ledger_ops} row so LedgerGuard
+     * reversal calls run strictly outside any database transaction. A {@code 503} response means
+     * the operation remains {@code PENDING} and may still complete in the background.
+     */
     public CreatePaymentResult refundPayment(
             UUID merchantId,
             UUID paymentId,
             String idempotencyKey) {
+        return executeLedgerApiOp(
+                merchantId, paymentId, idempotencyKey,
+                LedgerOpService.OP_REFUND, "/refunds", HttpStatus.CREATED.value(),
+                "merchant:" + merchantId, "refund:" + paymentId, "refund:" + paymentId
+        );
+    }
+
+    private CreatePaymentResult executeLedgerApiOp(
+            UUID merchantId,
+            UUID paymentId,
+            String idempotencyKey,
+            String opType,
+            String pathSuffix,
+            int successHttpStatus,
+            String actor,
+            String reason,
+            String ledgerKey) {
         Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
         Map<String, Object> canonical = new LinkedHashMap<>();
         canonical.put("method", "POST");
-        canonical.put("path", "/v1/payments/" + paymentId + "/refunds");
+        canonical.put("path", "/v1/payments/" + paymentId + pathSuffix);
         String requestHash = idempotencyHelper.hashCanonical(canonical);
+        String leaseOwner = opType.toLowerCase() + "-" + UUID.randomUUID();
+        Instant leaseUntil = now.plusMillis(ledgerOpService.getLeaseMs());
 
-        IdempotencyHelper.Reservation reservation =
-                idempotencyHelper.reserveOrReplay(merchantId, idempotencyKey, requestHash, now);
-        if (reservation.isReplay()) {
-            return new CreatePaymentResult(
-                    reservation.replay().status(), reservation.replay().bodyJson(), true);
+        LedgerClaim claim = transactionTemplate.execute(status -> {
+            IdempotencyHelper.Reservation reservation =
+                    idempotencyHelper.reserveOrReplay(merchantId, idempotencyKey, requestHash, now, leaseUntil);
+            if (reservation.isReplay()) {
+                return new LedgerClaim(null, null,
+                        new CreatePaymentResult(
+                                reservation.replay().status(), reservation.replay().bodyJson(), true));
+            }
+
+            if (reservation.resumed()) {
+                List<LedgerOpService.LedgerOpRow> byIdem = jdbcTemplate.query(
+                        """
+                        SELECT * FROM ledger_ops
+                        WHERE idempotency_key_row_id = ?
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                        FOR UPDATE
+                        """,
+                        LedgerOpService::mapRow,
+                        reservation.keyRowId()
+                );
+                if (!byIdem.isEmpty()) {
+                    LedgerOpService.LedgerOpRow prev = byIdem.getFirst();
+                    if (LedgerOpService.STATUS_COMPLETED.equals(prev.status())) {
+                        PaymentEntity p = paymentRepository.findById(paymentId).orElseThrow(
+                                () -> new ApiException(HttpStatus.NOT_FOUND, "NOT_FOUND", "Payment not found"));
+                        String json = ledgerOpService.buildStoredResponseJson(prev, p);
+                        idempotencyHelper.storeResponse(reservation.keyRowId(), successHttpStatus, json);
+                        return new LedgerClaim(null, null, new CreatePaymentResult(successHttpStatus, json, true));
+                    }
+                    if (LedgerOpService.STATUS_NEEDS_REVIEW.equals(prev.status())) {
+                        throw new ApiException(HttpStatus.CONFLICT, "LEDGER_OP_NEEDS_REVIEW",
+                                "Ledger operation for this payment requires admin review");
+                    }
+                    if (LedgerOpService.STATUS_PENDING.equals(prev.status())) {
+                        if (prev.lockedUntil() != null && prev.lockedUntil().isAfter(now)) {
+                            throw new ApiException(HttpStatus.CONFLICT, "IDEMPOTENCY_IN_PROGRESS",
+                                    "Request with this Idempotency-Key is in progress", 1);
+                        }
+                        LedgerOpService.LedgerOpRow reclaimed = reclaimLedgerOp(prev.id(), leaseOwner, leaseUntil, now);
+                        return new LedgerClaim(reclaimed, reservation.keyRowId(), null);
+                    }
+                }
+            }
+
+            PaymentEntity payment = lockMerchantPaymentOr404(merchantId, paymentId);
+
+            // Check any existing blocking op (PENDING or NEEDS_REVIEW) on this payment.
+            List<LedgerOpService.LedgerOpRow> blocking = jdbcTemplate.query(
+                    """
+                    SELECT * FROM ledger_ops
+                    WHERE payment_id = ? AND status IN ('PENDING', 'NEEDS_REVIEW')
+                    FOR UPDATE
+                    """,
+                    LedgerOpService::mapRow,
+                    paymentId
+            );
+            if (!blocking.isEmpty()) {
+                LedgerOpService.LedgerOpRow existing = blocking.getFirst();
+                if (LedgerOpService.STATUS_NEEDS_REVIEW.equals(existing.status())) {
+                    throw new ApiException(HttpStatus.CONFLICT, "LEDGER_OP_NEEDS_REVIEW",
+                            "Ledger operation for this payment requires admin review");
+                }
+                if (!opType.equals(existing.opType())) {
+                    throw new ApiException(HttpStatus.CONFLICT, "INVALID_PAYMENT_STATE",
+                            "Another ledger operation is already pending for this payment");
+                }
+                if (existing.lockedUntil() != null && existing.lockedUntil().isAfter(now)) {
+                    String inProgressCode = LedgerOpService.OP_CAPTURE.equals(opType)
+                            ? "CAPTURE_IN_PROGRESS" : "REFUND_IN_PROGRESS";
+                    throw new ApiException(HttpStatus.CONFLICT, inProgressCode,
+                            opType + " for this payment is already in progress", 1);
+                }
+                // Reclaim unlocked/expired PENDING op keeping its immutable saved snapshot values.
+                LedgerOpService.LedgerOpRow reclaimed = reclaimLedgerOp(existing.id(), leaseOwner, leaseUntil, now);
+                return new LedgerClaim(reclaimed, reservation.keyRowId(), null);
+            }
+
+            UUID captureJournalId = null;
+            if (LedgerOpService.OP_CAPTURE.equals(opType)) {
+                if (payment.getStatus() != PaymentStatus.AUTHORIZED) {
+                    throw new ApiException(HttpStatus.CONFLICT, "INVALID_PAYMENT_STATE",
+                            "Only authorized payments can be captured");
+                }
+            } else {
+                if (payment.getStatus() != PaymentStatus.CAPTURED) {
+                    throw new ApiException(HttpStatus.CONFLICT, "INVALID_PAYMENT_STATE",
+                            "Only captured payments can be refunded");
+                }
+                captureJournalId = payment.getLedgerCaptureJournalId();
+                if (captureJournalId == null) {
+                    throw new ApiException(HttpStatus.CONFLICT, "INVALID_PAYMENT_STATE",
+                            "Payment has no capture journal to reverse");
+                }
+            }
+
+            FeeCalculator.FeeBreakdown breakdown =
+                    FeeCalculator.calculateBreakdown(payment.getAmountPaise(), payment.getFeePayer());
+            UUID opId = UUID.randomUUID();
+            jdbcTemplate.update(
+                    """
+                    INSERT INTO ledger_ops (
+                        id, payment_id, idempotency_key_row_id, op_type, status, actor, reason,
+                        ledger_idempotency_key, amount_paise, fee_paise, total_paise, net_to_merchant_paise,
+                        fee_payer, currency, capture_journal_id, retry_count, max_attempts, next_attempt_at,
+                        locked_by, locked_until, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+                    """,
+                    opId, paymentId, reservation.keyRowId(), opType, actor, reason,
+                    ledgerKey, breakdown.amountPaise(), breakdown.feePaise(), breakdown.totalPaise(),
+                    breakdown.netToMerchantPaise(), breakdown.feePayer(), payment.getCurrency().trim(),
+                    captureJournalId, ledgerOpService.getDefaultMaxAttempts(), Timestamp.from(now),
+                    leaseOwner, Timestamp.from(leaseUntil), Timestamp.from(now), Timestamp.from(now)
+            );
+            LedgerOpService.LedgerOpRow created = jdbcTemplate.queryForObject(
+                    "SELECT * FROM ledger_ops WHERE id = ?", LedgerOpService::mapRow, opId);
+            return new LedgerClaim(created, reservation.keyRowId(), null);
+        });
+
+        if (claim == null) {
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR",
+                    "Failed to claim ledger operation");
+        }
+        if (claim.replayResult() != null) {
+            return claim.replayResult();
         }
 
-        PaymentEntity payment = lockMerchantPaymentOr404(merchantId, paymentId);
-        if (payment.getStatus() != PaymentStatus.CAPTURED) {
-            throw new ApiException(HttpStatus.CONFLICT, "INVALID_PAYMENT_STATE",
-                    "Only captured payments can be refunded");
+        // Execute strictly outside any DB transaction using only the saved snapshot values.
+        String responseJson = ledgerOpService.executeLeasedOp(claim.op(), leaseOwner, claim.idempotencyKeyRowId());
+        if (responseJson == null) {
+            throw new ApiException(HttpStatus.CONFLICT, "IDEMPOTENCY_IN_PROGRESS",
+                    "Ledger operation lease was superseded; retry to inspect final status", 1);
         }
-        UUID captureJournalId = payment.getLedgerCaptureJournalId();
-        if (captureJournalId == null) {
-            throw new ApiException(HttpStatus.CONFLICT, "INVALID_PAYMENT_STATE",
-                    "Payment has no capture journal to reverse");
-        }
+        return new CreatePaymentResult(successHttpStatus, responseJson, false);
+    }
 
-        FeeCalculator.FeeBreakdown refundBreakdown =
-                FeeCalculator.calculateBreakdown(payment.getAmountPaise(), payment.getFeePayer());
-
-        UUID refundJournalId = ledgerClient.reverseJournal(paymentId, captureJournalId);
-
-        payment.setLedgerRefundJournalId(refundJournalId);
-        paymentStateMachine.transition(payment, PaymentStatus.REFUNDED, "merchant:" + merchantId, "Payment refunded");
-
-        UUID eventId = UUID.randomUUID();
-        Map<String, Object> outboxPayload = new LinkedHashMap<>();
-        outboxPayload.put("eventId", eventId);
-        outboxPayload.put("paymentId", paymentId);
-        outboxPayload.put("merchantId", merchantId);
-        outboxPayload.put("amountPaise", payment.getAmountPaise());
-        outboxPayload.put("feePaise", refundBreakdown.feePaise());
-        outboxPayload.put("totalPaise", refundBreakdown.totalPaise());
-        outboxPayload.put("netToMerchantPaise", refundBreakdown.netToMerchantPaise());
-        outboxPayload.put("feePayer", refundBreakdown.feePayer());
-        outboxPayload.put("currency", payment.getCurrency().trim());
-        outboxPayload.put("status", PaymentStatus.REFUNDED.dbValue());
-        outboxPayload.put("ledgerCaptureJournalId", captureJournalId);
-        outboxPayload.put("ledgerRefundJournalId", refundJournalId);
-        outboxPayload.put("occurredAt", payment.getUpdatedAt());
-        outboxPayload.put("createdAt", payment.getUpdatedAt());
-        insertOutboxEvent(eventId, paymentId, "payment.refunded", outboxPayload, payment.getUpdatedAt());
-
-        RefundResponse response = new RefundResponse(
-                paymentId,
-                PaymentStatus.REFUNDED.dbValue(),
-                payment.getAmountPaise(),
-                payment.getCurrency().trim(),
-                payment.getMerchantReference(),
-                captureJournalId,
-                refundJournalId,
-                payment.getUpdatedAt(),
-                refundBreakdown.totalPaise(),
-                refundBreakdown.feePaise(),
-                refundBreakdown.netToMerchantPaise(),
-                refundBreakdown.feePayer()
+    private LedgerOpService.LedgerOpRow reclaimLedgerOp(
+            UUID opId, String leaseOwner, Instant leaseUntil, Instant now) {
+        jdbcTemplate.update(
+                """
+                UPDATE ledger_ops
+                SET locked_by = ?, locked_until = ?, next_attempt_at = ?, updated_at = ?
+                WHERE id = ? AND status = 'PENDING'
+                """,
+                leaseOwner, Timestamp.from(leaseUntil), Timestamp.from(now), Timestamp.from(now), opId
         );
-        String responseJson = objectMapper.writeValueAsString(response);
-        idempotencyHelper.storeResponse(reservation.keyRowId(), HttpStatus.CREATED.value(), responseJson);
+        return jdbcTemplate.queryForObject("SELECT * FROM ledger_ops WHERE id = ?", LedgerOpService::mapRow, opId);
+    }
 
-        return new CreatePaymentResult(HttpStatus.CREATED.value(), responseJson, false);
+    private record LedgerClaim(
+            LedgerOpService.LedgerOpRow op,
+            UUID idempotencyKeyRowId,
+            CreatePaymentResult replayResult
+    ) {
     }
 
     @Transactional(readOnly = true)

@@ -100,18 +100,15 @@ Allowed transitions:
 
 ## 10. Known limitations
 
-### Database transactions and row locks held during outbound HTTP calls
+### Non-transactional outbound HTTP (`V8` + `V9`)
 
-The following call sites hold a PostgreSQL connection (and, where noted, a row lock) while waiting on outbound HTTP I/O. Concurrency through these paths is therefore bounded by the Hikari connection pool size (`16` by default via `PAYMENTS_DB_POOL_SIZE`): slow or stalled downstreams can exhaust the pool until requests time out.
+As of Flyway `V8` and `V9`, **none** of the outbound HTTP paths (`OutboxRelay`, webhook register/delete sync, `confirm`, checkout start, capture, auto-capture, and refund) hold PostgreSQL transactions or row locks during outbound HTTP calls. They use short claim/finalize transactions with leased intent tables (`outbox_events`, `webhook_sync_ops`, `auth_dispatch_requests`, `ledger_ops`) and linearizable batch lease renewal.
 
-| Class | Outbound HTTP call held in TX | Lock / pool impact |
-| --- | --- | --- |
-| `PaymentApiService` | `simulatorClient.requestAuthorization(...)` (confirm); `ledgerClient.postCaptureJournal(...)` (capture); `ledgerClient.reverseJournal(...)` (refund) | Holds payment row lock (`FOR UPDATE`) and a pooled DB connection for up to the HTTP read timeout (`5 s`). |
-| `OutboxRelay` | `hookmendClient.ingestEvent(...)` (when `OUTBOX_RELAY_ENABLED=true`) | Holds `FOR UPDATE SKIP LOCKED` claim on outbox row and a pooled DB connection for the duration of the ingest HTTP call. |
-| `CheckoutInternalService` | `simulatorClient.requestAuthorization(...)` during `/internal/checkout/pay` | Holds checkout session row lock and a pooled DB connection while calling the simulator. |
-| `WebhookEndpointService` | `hookmendClient.upsertMerchantSource(...)` during `registerEndpoint` and `hookmendClient.deactivateSource(...)` during `deleteEndpoint` | Holds a pooled DB connection during source sync/deactivation (and `FOR UPDATE` row lock on delete). **Schema provisioning** (`provisionAllSchemas`) runs strictly **outside** any transaction after the endpoint row commits. |
-
-Other sandbox limitations:
+Important operational notes:
+- **Async completion after `503`:** A `confirm`, `capture`, or `refund` request that returns `503` (`PAYMENT_PROCESSOR_UNAVAILABLE` / `PAYMENT_LEDGER_UNAVAILABLE`) leaves its durable row `PENDING` and **may complete later** in the background via `AuthDispatchWorker` or `LedgerOpWorker`.
+- **`NEEDS_REVIEW` blocks further ops:** Unknown LedgerGuard outcomes exhausted past `LEDGER_OPS_MAX_ATTEMPTS`, unexpected `409` responses, or permanent errors after a reversal request exists move to `NEEDS_REVIEW` (never `FAILED`). Inspect and retry via `GET /v1/admin/ledger-ops` and `POST /v1/admin/ledger-ops/{id}/retry`.
+- **Exhausted confirm retries:** If `auth_dispatch_requests` exhausts retries, the payment is marked `failed` (`authorization_dispatch_exhausted`) even if the simulator received the request.
+- **No `by-reference` lookup in LedgerGuard:** `LedgerClient` does not add or call any `by-reference` lookup endpoints; an unexpected `409` on capture moves directly to `NEEDS_REVIEW`.
 - **Shared Hookmend ingest secret:** All merchant sources share one ingest secret env var (zero-downtime rotation documented in [docs/WEBHOOKS.md](./WEBHOOKS.md)).
 - **Sandbox reversal approver:** Automatic approval by `rayspay-sandbox-approver` satisfies LedgerGuard's distinct-identity check for test mode only, not real four-eyes control.
 - **Test mode only:** Fake money only; not audited or intended for real payment card or bank data.
