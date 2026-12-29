@@ -413,14 +413,14 @@ class LedgerOpsNonTransactionalIT {
                 INSERT INTO ledger_ops (
                     id, payment_id, op_type, status, actor, reason, ledger_idempotency_key,
                     amount_paise, fee_paise, total_paise, net_to_merchant_paise, fee_payer, currency,
-                    reversal_request_id, retry_count, max_attempts, locked_by, locked_until, next_attempt_at,
-                    created_at, updated_at
+                    capture_journal_id, reversal_request_id, retry_count, max_attempts, locked_by, locked_until,
+                    next_attempt_at, created_at, updated_at
                 )
                 VALUES (?, ?, 'REFUND', 'PENDING', 'test', 'Crash after approve', ?,
                         6300, 126, 6300, 6174, 'merchant', 'INR',
-                        ?, 0, 2, 'dead-worker', ?, ?, ?, ?)
+                        ?, ?, 0, 2, 'dead-worker', ?, ?, ?, ?)
                 """,
-                opRefAfter, pRefAfter, "refund:" + pRefAfter, savedReqId,
+                opRefAfter, pRefAfter, "refund:" + pRefAfter, capJId, savedReqId,
                 Timestamp.from(past), Timestamp.from(past), Timestamp.from(past), Timestamp.from(past)
         );
         int revReqBefore = REV_REQ_POST_COUNT.get();
@@ -702,7 +702,7 @@ class LedgerOpsNonTransactionalIT {
                     .orElse(null);
             UUID existingRev = origJournal != null ? REV_JOURNAL_BY_ORIGINAL.get(origJournal) : null;
             if (existingRev != null) {
-                send(exchange, 200, "{\"journalEntryId\":\"" + existingRev + "\"}", null);
+                send(exchange, 201, "{\"journalEntryId\":\"" + existingRev + "\"}", null);
                 return;
             }
             REV_APPROVE_POST_COUNT.incrementAndGet();
