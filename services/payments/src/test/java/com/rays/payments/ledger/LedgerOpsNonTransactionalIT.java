@@ -90,6 +90,8 @@ class LedgerOpsNonTransactionalIT {
     private static final AtomicInteger JOURNAL_OVERRIDE_STATUS = new AtomicInteger(0);
     private static final AtomicInteger REV_REQ_OVERRIDE_STATUS = new AtomicInteger(0);
     private static final AtomicInteger REV_APPROVE_OVERRIDE_STATUS = new AtomicInteger(0);
+    private static volatile boolean ACCOUNT_BAD_RESPONSE = false;
+    private static volatile boolean JOURNAL_BAD_RESPONSE = false;
     private static volatile String RETRY_AFTER_HEADER = null;
     private static volatile CountDownLatch JOURNAL_ENTERED = new CountDownLatch(1);
     private static volatile CountDownLatch JOURNAL_GATE = new CountDownLatch(0);
@@ -129,6 +131,8 @@ class LedgerOpsNonTransactionalIT {
         JOURNAL_OVERRIDE_STATUS.set(0);
         REV_REQ_OVERRIDE_STATUS.set(0);
         REV_APPROVE_OVERRIDE_STATUS.set(0);
+        ACCOUNT_BAD_RESPONSE = false;
+        JOURNAL_BAD_RESPONSE = false;
         RETRY_AFTER_HEADER = null;
         JOURNAL_ENTERED = new CountDownLatch(1);
         JOURNAL_GATE = new CountDownLatch(0);
@@ -555,6 +559,288 @@ class LedgerOpsNonTransactionalIT {
                 "SELECT status FROM payments WHERE id = ?", String.class, pRef)).isEqualTo("refunded");
     }
 
+    @Test
+    void finalDbWriteFailsRepeatedlyForCaptureCountsRetriesAppliesBackoffMovesToNeedsReviewAndAdminRetrySucceeds() throws Exception {
+        MerchantCreds m = bootstrapMerchant();
+        UUID p = createPayment(m, 5500L, "manual");
+        authorize(p);
+
+        UUID opId = UUID.randomUUID();
+        Instant past = Instant.now().minusSeconds(1);
+        jdbcTemplate.update(
+                """
+                INSERT INTO ledger_ops (
+                    id, payment_id, op_type, status, actor, reason, ledger_idempotency_key,
+                    amount_paise, fee_paise, total_paise, net_to_merchant_paise, fee_payer, currency,
+                    retry_count, max_attempts, next_attempt_at, created_at, updated_at
+                )
+                VALUES (?, ?, 'CAPTURE', 'PENDING', 'test', 'DB fail capture', ?,
+                        5500, 110, 5500, 5390, 'merchant', 'INR',
+                        0, 2, ?, ?, ?)
+                """,
+                opId, p, "capture:" + p,
+                Timestamp.from(past), Timestamp.from(past), Timestamp.from(past)
+        );
+
+        String fnName = "fail_cap_tx2_" + p.toString().replace("-", "");
+        String trgName = "trg_" + fnName;
+        jdbcTemplate.execute("""
+                CREATE OR REPLACE FUNCTION %s() RETURNS TRIGGER AS $$
+                BEGIN
+                    IF NEW.event_type = 'payment.captured' AND NEW.aggregate_id = '%s'::uuid THEN
+                        RAISE EXCEPTION 'simulated capture TX2 DB failure';
+                    END IF;
+                    RETURN NEW;
+                END;
+                $$ LANGUAGE plpgsql;
+                """.formatted(fnName, p));
+        jdbcTemplate.execute("""
+                CREATE TRIGGER %s
+                BEFORE INSERT ON outbox_events
+                FOR EACH ROW EXECUTE FUNCTION %s();
+                """.formatted(trgName, fnName));
+        try {
+            // Attempt 1: journal committed in stub, TX 2 fails -> retry_count=1, backoff, lease released, PENDING
+            Instant beforeAttempt1 = Instant.now();
+            assertThat(ledgerOpWorker.processPendingOnce().failed()).isEqualTo(1);
+            Map<String, Object> row1 = jdbcTemplate.queryForMap(
+                    "SELECT status, retry_count, next_attempt_at, locked_by, last_error FROM ledger_ops WHERE id = ?", opId);
+            assertThat(row1.get("status")).isEqualTo("PENDING");
+            assertThat(row1.get("retry_count")).isEqualTo(1);
+            assertThat(row1.get("locked_by")).isNull();
+            assertThat(((Timestamp) row1.get("next_attempt_at")).toInstant())
+                    .isAfter(beforeAttempt1.plusMillis(200));
+            assertThat(row1.get("last_error").toString()).startsWith("unexpected_");
+            assertThat(JOURNAL_POST_COUNT.get()).isEqualTo(1);
+            assertThat(jdbcTemplate.queryForObject(
+                    "SELECT status FROM payments WHERE id = ?", String.class, p)).isEqualTo("authorized");
+
+            // Attempt 2: reaches max_attempts (2) -> NEEDS_REVIEW (never FAILED), still 1 journal
+            jdbcTemplate.update("UPDATE ledger_ops SET next_attempt_at = ? WHERE id = ?",
+                    Timestamp.from(Instant.now().minusSeconds(1)), opId);
+            assertThat(ledgerOpWorker.processPendingOnce().failed()).isEqualTo(1);
+            Map<String, Object> row2 = jdbcTemplate.queryForMap(
+                    "SELECT status, retry_count, locked_by FROM ledger_ops WHERE id = ?", opId);
+            assertThat(row2.get("status")).isEqualTo("NEEDS_REVIEW");
+            assertThat(row2.get("retry_count")).isEqualTo(2);
+            assertThat(row2.get("locked_by")).isNull();
+            assertThat(JOURNAL_POST_COUNT.get()).isEqualTo(1);
+        } finally {
+            jdbcTemplate.execute("DROP TRIGGER IF EXISTS " + trgName + " ON outbox_events");
+            jdbcTemplate.execute("DROP FUNCTION IF EXISTS " + fnName + "()");
+        }
+
+        // Remove cause -> admin retry -> completes cleanly with STILL exactly 1 journal
+        mockMvc.perform(post("/v1/admin/ledger-ops/" + opId + "/retry")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PENDING"))
+                .andExpect(jsonPath("$.retryCount").value(0));
+        assertThat(ledgerOpWorker.processPendingOnce().completed()).isEqualTo(1);
+        assertThat(JOURNAL_POST_COUNT.get()).isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM payments WHERE id = ?", String.class, p)).isEqualTo("captured");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM ledger_ops WHERE id = ?", String.class, opId)).isEqualTo("COMPLETED");
+    }
+
+    @Test
+    void finalDbWriteFailsRepeatedlyForRefundCountsRetriesAppliesBackoffMovesToNeedsReviewAndAdminRetrySucceeds() throws Exception {
+        MerchantCreds m = bootstrapMerchant();
+        UUID p = createPayment(m, 6600L, "manual");
+        authorize(p);
+        mockMvc.perform(post("/v1/payments/" + p + "/capture")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, "dbf-cap-" + UUID.randomUUID()))
+                .andExpect(status().isOk());
+        UUID capJournalId = jdbcTemplate.queryForObject(
+                "SELECT ledger_capture_journal_id FROM payments WHERE id = ?", UUID.class, p);
+
+        UUID opId = UUID.randomUUID();
+        Instant past = Instant.now().minusSeconds(1);
+        jdbcTemplate.update(
+                """
+                INSERT INTO ledger_ops (
+                    id, payment_id, op_type, status, actor, reason, ledger_idempotency_key,
+                    amount_paise, fee_paise, total_paise, net_to_merchant_paise, fee_payer, currency,
+                    capture_journal_id, retry_count, max_attempts, next_attempt_at, created_at, updated_at
+                )
+                VALUES (?, ?, 'REFUND', 'PENDING', 'test', 'DB fail refund', ?,
+                        6600, 132, 6600, 6468, 'merchant', 'INR',
+                        ?, 0, 2, ?, ?, ?)
+                """,
+                opId, p, "refund:" + p, capJournalId,
+                Timestamp.from(past), Timestamp.from(past), Timestamp.from(past)
+        );
+
+        String fnName = "fail_ref_tx2_" + p.toString().replace("-", "");
+        String trgName = "trg_" + fnName;
+        jdbcTemplate.execute("""
+                CREATE OR REPLACE FUNCTION %s() RETURNS TRIGGER AS $$
+                BEGIN
+                    IF NEW.event_type = 'payment.refunded' AND NEW.aggregate_id = '%s'::uuid THEN
+                        RAISE EXCEPTION 'simulated refund TX2 DB failure';
+                    END IF;
+                    RETURN NEW;
+                END;
+                $$ LANGUAGE plpgsql;
+                """.formatted(fnName, p));
+        jdbcTemplate.execute("""
+                CREATE TRIGGER %s
+                BEFORE INSERT ON outbox_events
+                FOR EACH ROW EXECUTE FUNCTION %s();
+                """.formatted(trgName, fnName));
+        try {
+            // Attempt 1: reversal created & approved in stub, TX 2 fails -> retry_count=1, backoff, PENDING
+            Instant beforeAttempt1 = Instant.now();
+            assertThat(ledgerOpWorker.processPendingOnce().failed()).isEqualTo(1);
+            Map<String, Object> row1 = jdbcTemplate.queryForMap(
+                    "SELECT status, retry_count, next_attempt_at, locked_by, last_error, reversal_request_id FROM ledger_ops WHERE id = ?", opId);
+            assertThat(row1.get("status")).isEqualTo("PENDING");
+            assertThat(row1.get("retry_count")).isEqualTo(1);
+            assertThat(row1.get("locked_by")).isNull();
+            assertThat(row1.get("reversal_request_id")).isNotNull();
+            assertThat(((Timestamp) row1.get("next_attempt_at")).toInstant())
+                    .isAfter(beforeAttempt1.plusMillis(200));
+            assertThat(row1.get("last_error").toString()).startsWith("unexpected_");
+            assertThat(REV_REQ_POST_COUNT.get()).isEqualTo(1);
+            assertThat(REV_APPROVE_POST_COUNT.get()).isEqualTo(1);
+            assertThat(jdbcTemplate.queryForObject(
+                    "SELECT status FROM payments WHERE id = ?", String.class, p)).isEqualTo("captured");
+
+            // Attempt 2: reaches max_attempts (2) -> NEEDS_REVIEW (never FAILED), still 1 reversal request & 1 journal
+            jdbcTemplate.update("UPDATE ledger_ops SET next_attempt_at = ? WHERE id = ?",
+                    Timestamp.from(Instant.now().minusSeconds(1)), opId);
+            assertThat(ledgerOpWorker.processPendingOnce().failed()).isEqualTo(1);
+            Map<String, Object> row2 = jdbcTemplate.queryForMap(
+                    "SELECT status, retry_count, locked_by FROM ledger_ops WHERE id = ?", opId);
+            assertThat(row2.get("status")).isEqualTo("NEEDS_REVIEW");
+            assertThat(row2.get("retry_count")).isEqualTo(2);
+            assertThat(row2.get("locked_by")).isNull();
+            assertThat(REV_REQ_POST_COUNT.get()).isEqualTo(1);
+            assertThat(REV_APPROVE_POST_COUNT.get()).isEqualTo(1);
+        } finally {
+            jdbcTemplate.execute("DROP TRIGGER IF EXISTS " + trgName + " ON outbox_events");
+            jdbcTemplate.execute("DROP FUNCTION IF EXISTS " + fnName + "()");
+        }
+
+        // Remove cause -> admin retry -> completes cleanly with STILL 1 reversal request & 1 reversal journal
+        mockMvc.perform(post("/v1/admin/ledger-ops/" + opId + "/retry")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PENDING"))
+                .andExpect(jsonPath("$.retryCount").value(0));
+        assertThat(ledgerOpWorker.processPendingOnce().completed()).isEqualTo(1);
+        assertThat(REV_REQ_POST_COUNT.get()).isEqualTo(1);
+        assertThat(REV_APPROVE_POST_COUNT.get()).isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM payments WHERE id = ?", String.class, p)).isEqualTo("refunded");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM ledger_ops WHERE id = ?", String.class, opId)).isEqualTo("COMPLETED");
+    }
+
+    @Test
+    void accountCreationAndResponseParsingFailuresCountAttemptsApplyBackoffAndMoveToNeedsReview() throws Exception {
+        Instant past = Instant.now().minusSeconds(1);
+
+        // Case A: Account creation response parsing fails (non-LedgerCallException RuntimeException)
+        MerchantCreds mAcct = bootstrapMerchant();
+        UUID pAcct = createPayment(mAcct, 4100L, "manual");
+        authorize(pAcct);
+        UUID opAcct = UUID.randomUUID();
+        jdbcTemplate.update(
+                """
+                INSERT INTO ledger_ops (
+                    id, payment_id, op_type, status, actor, reason, ledger_idempotency_key,
+                    amount_paise, fee_paise, total_paise, net_to_merchant_paise, fee_payer, currency,
+                    retry_count, max_attempts, next_attempt_at, created_at, updated_at
+                )
+                VALUES (?, ?, 'CAPTURE', 'PENDING', 'test', 'Bad account response', ?,
+                        4100, 82, 4100, 4018, 'merchant', 'INR',
+                        0, 2, ?, ?, ?)
+                """,
+                opAcct, pAcct, "capture:" + pAcct,
+                Timestamp.from(past), Timestamp.from(past), Timestamp.from(past)
+        );
+        ACCOUNT_BAD_RESPONSE = true;
+        Instant beforeAcct1 = Instant.now();
+        assertThat(ledgerOpWorker.processPendingOnce().failed()).isEqualTo(1);
+        Map<String, Object> acctRow1 = jdbcTemplate.queryForMap(
+                "SELECT status, retry_count, next_attempt_at, last_error FROM ledger_ops WHERE id = ?", opAcct);
+        assertThat(acctRow1.get("status")).isEqualTo("PENDING");
+        assertThat(acctRow1.get("retry_count")).isEqualTo(1);
+        assertThat(((Timestamp) acctRow1.get("next_attempt_at")).toInstant())
+                .isAfter(beforeAcct1.plusMillis(200));
+        assertThat(acctRow1.get("last_error").toString()).startsWith("unexpected_");
+        assertThat(JOURNAL_POST_COUNT.get()).isZero();
+
+        jdbcTemplate.update("UPDATE ledger_ops SET next_attempt_at = ? WHERE id = ?",
+                Timestamp.from(Instant.now().minusSeconds(1)), opAcct);
+        assertThat(ledgerOpWorker.processPendingOnce().failed()).isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM ledger_ops WHERE id = ?", String.class, opAcct)).isEqualTo("NEEDS_REVIEW");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT retry_count FROM ledger_ops WHERE id = ?", Integer.class, opAcct)).isEqualTo(2);
+
+        ACCOUNT_BAD_RESPONSE = false;
+        mockMvc.perform(post("/v1/admin/ledger-ops/" + opAcct + "/retry")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN))
+                .andExpect(status().isOk());
+        assertThat(ledgerOpWorker.processPendingOnce().completed()).isEqualTo(1);
+        assertThat(JOURNAL_POST_COUNT.get()).isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM payments WHERE id = ?", String.class, pAcct)).isEqualTo("captured");
+
+        // Case B: Journal committed in stub, but response parsing fails (non-LedgerCallException RuntimeException)
+        JOURNAL_POST_COUNT.set(0);
+        MerchantCreds mParse = bootstrapMerchant();
+        UUID pParse = createPayment(mParse, 4200L, "manual");
+        authorize(pParse);
+        UUID opParse = UUID.randomUUID();
+        jdbcTemplate.update(
+                """
+                INSERT INTO ledger_ops (
+                    id, payment_id, op_type, status, actor, reason, ledger_idempotency_key,
+                    amount_paise, fee_paise, total_paise, net_to_merchant_paise, fee_payer, currency,
+                    retry_count, max_attempts, next_attempt_at, created_at, updated_at
+                )
+                VALUES (?, ?, 'CAPTURE', 'PENDING', 'test', 'Bad journal response', ?,
+                        4200, 84, 4200, 4116, 'merchant', 'INR',
+                        0, 2, ?, ?, ?)
+                """,
+                opParse, pParse, "capture:" + pParse,
+                Timestamp.from(past), Timestamp.from(past), Timestamp.from(past)
+        );
+        JOURNAL_BAD_RESPONSE = true;
+        Instant beforeParse1 = Instant.now();
+        assertThat(ledgerOpWorker.processPendingOnce().failed()).isEqualTo(1);
+        Map<String, Object> parseRow1 = jdbcTemplate.queryForMap(
+                "SELECT status, retry_count, next_attempt_at, last_error FROM ledger_ops WHERE id = ?", opParse);
+        assertThat(parseRow1.get("status")).isEqualTo("PENDING");
+        assertThat(parseRow1.get("retry_count")).isEqualTo(1);
+        assertThat(((Timestamp) parseRow1.get("next_attempt_at")).toInstant())
+                .isAfter(beforeParse1.plusMillis(200));
+        assertThat(parseRow1.get("last_error").toString()).startsWith("unexpected_");
+        assertThat(JOURNAL_POST_COUNT.get()).isEqualTo(1);
+
+        jdbcTemplate.update("UPDATE ledger_ops SET next_attempt_at = ? WHERE id = ?",
+                Timestamp.from(Instant.now().minusSeconds(1)), opParse);
+        assertThat(ledgerOpWorker.processPendingOnce().failed()).isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM ledger_ops WHERE id = ?", String.class, opParse)).isEqualTo("NEEDS_REVIEW");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT retry_count FROM ledger_ops WHERE id = ?", Integer.class, opParse)).isEqualTo(2);
+
+        JOURNAL_BAD_RESPONSE = false;
+        mockMvc.perform(post("/v1/admin/ledger-ops/" + opParse + "/retry")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN))
+                .andExpect(status().isOk());
+        assertThat(ledgerOpWorker.processPendingOnce().completed()).isEqualTo(1);
+        assertThat(JOURNAL_POST_COUNT.get()).isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM payments WHERE id = ?", String.class, pParse)).isEqualTo("captured");
+    }
+
     private int countIdleInTransactionDirect() throws Exception {
         try (Connection conn = DriverManager.getConnection(
                 POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
@@ -633,6 +919,10 @@ class LedgerOpsNonTransactionalIT {
     private static void handleAccounts(HttpExchange exchange) throws IOException {
         byte[] raw = exchange.getRequestBody().readAllBytes();
         if ("POST".equals(exchange.getRequestMethod())) {
+            if (ACCOUNT_BAD_RESPONSE) {
+                send(exchange, 201, "{\"unexpected\":\"account\"}", null);
+                return;
+            }
             String code = STUB_MAPPER.readTree(raw).path("code").asString();
             UUID id = ACCOUNT_BY_CODE.computeIfAbsent(code, c -> UUID.randomUUID());
             send(exchange, 201, "{\"id\":\"" + id + "\",\"code\":\"" + code
@@ -681,6 +971,10 @@ class LedgerOpsNonTransactionalIT {
             JOURNAL_POST_COUNT.incrementAndGet();
             return UUID.randomUUID();
         });
+        if (JOURNAL_BAD_RESPONSE) {
+            send(exchange, 201, "{\"unexpected\":\"journal\"}", null);
+            return;
+        }
         send(exchange, 201, "{\"journalEntryId\":\"" + jId + "\",\"referenceId\":\"" + idemKey + "\"}", null);
     }
 

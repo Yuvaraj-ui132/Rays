@@ -55,12 +55,14 @@ Partial unique index:
 | Unknown outcome (`429`/`408`/`5xx`/timeout/IO) when `retry_count >= max_attempts` | **Never mark `FAILED`.** Log `WARN`, keep blocking new ops on this payment, expose in admin list | `NEEDS_REVIEW` |
 | Unexpected `409` (capture `409`, unresolved refund `409`, unresolved account `409`) | Log `WARN`, keep blocking new ops on this payment | `NEEDS_REVIEW` |
 | Permanent `4xx` (non-`408`/`429`/`409`) **after** `reversal_request_id` exists | Log `WARN`, keep blocking new ops on this payment | `NEEDS_REVIEW` |
+| Non-ledger-call failure (final DB write, account creation, or response parsing) | Count attempt, apply exponential backoff with jitter, release lease; move to `NEEDS_REVIEW` at `max_attempts` (**never `FAILED`**). If the DB itself is unavailable while recording failure, leave the lease so lease expiry recovers the op | `PENDING` or `NEEDS_REVIEW` |
 | Permanent `4xx` (non-`408`/`429`/`409`) **before** any journal or reversal request exists | Safe rejection; delete uncommitted `idempotency_keys` row | `FAILED` |
 
 ## 5. Admin Inspection & Retry (`X-Admin-Token`, audited)
 
 - `GET /v1/admin/ledger-ops?status=NEEDS_REVIEW&limit=50` — lists ops (default `NEEDS_REVIEW`, safe metadata only; never secrets/tokens).
 - `POST /v1/admin/ledger-ops/{id}/retry` — transitions `NEEDS_REVIEW` → `PENDING` (`retry_count = 0`, `next_attempt_at = NOW()`, clears lease) and writes `ledger_op.retried` to `admin_audit_log`.
+- **Limitation:** `NEEDS_REVIEW` operations can **only be retried**. There is no way yet to close or dismiss a `NEEDS_REVIEW` operation whose retry can never succeed.
 
 ## 6. Idempotency & Crash-Window Semantics
 

@@ -141,9 +141,11 @@ public class LedgerOpService {
             handleLedgerCallFailure(op, leaseOwner, targetIdemKeyRowId, ex);
             throw ex;
         } catch (RuntimeException ex) {
-            // Release lease on synchronous non-HTTP failure (e.g., DB trigger exception during TX 2)
-            // so retries do not stall until lease expiry. Hard JVM crashes recover via lease expiry.
-            releaseLeaseIfOwned(op.id(), leaseOwner);
+            // Count any non-ledger-call failure (e.g., final DB write, account creation, or response
+            // parsing failure), apply backoff, and move to NEEDS_REVIEW at max_attempts — never
+            // FAILED. If the DB itself is unavailable while recording this, leave the lease so
+            // lease expiry recovers the operation.
+            handleNonLedgerFailure(op, leaseOwner, ex);
             throw ex;
         }
     }
@@ -450,19 +452,37 @@ public class LedgerOpService {
         ));
     }
 
-    private void releaseLeaseIfOwned(UUID opId, String leaseOwner) {
+    private void handleNonLedgerFailure(LedgerOpRow op, String leaseOwner, RuntimeException ex) {
+        Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
+        int nextCount = op.retryCount() + 1;
+        String err = truncate("unexpected_" + ex.getClass().getSimpleName());
+
         try {
-            transactionTemplate.executeWithoutResult(status -> jdbcTemplate.update(
+            if (nextCount >= op.maxAttempts()) {
+                // Unknown outcome after max attempts MUST become NEEDS_REVIEW — never FAILED.
+                markNeedsReviewIfOwned(op, leaseOwner, nextCount, err, now);
+                return;
+            }
+            long delayMs = OutboxRelay.computeBackoffWithJitterMs(
+                    nextCount, backoffBaseMs, backoffMaxMs, ThreadLocalRandom.current().nextDouble());
+            Instant nextAttempt = now.plusMillis(Math.max(0L, delayMs));
+            Integer updated = transactionTemplate.execute(status -> jdbcTemplate.update(
                     """
                     UPDATE ledger_ops
-                    SET locked_by = NULL, locked_until = NULL, updated_at = ?
+                    SET retry_count = ?, next_attempt_at = ?, last_error = ?,
+                        locked_by = NULL, locked_until = NULL, updated_at = ?
                     WHERE id = ? AND status = 'PENDING' AND locked_by = ?
                     """,
-                    Timestamp.from(Instant.now(clock).truncatedTo(ChronoUnit.MICROS)),
-                    opId, leaseOwner
+                    nextCount, Timestamp.from(nextAttempt), err, Timestamp.from(now), op.id(), leaseOwner
             ));
-        } catch (RuntimeException ex) {
-            log.warn("Failed to release ledger op lease opId={} type={}", opId, ex.getClass().getSimpleName());
+            if (updated != null && updated == 1) {
+                log.warn("Ledger op non-ledger failure scheduled for retry opId={} paymentId={} opType={} attempts={} nextAttemptAt={} reason={}",
+                        op.id(), op.paymentId(), op.opType(), nextCount, nextAttempt, err);
+            }
+        } catch (RuntimeException dbEx) {
+            // Database itself may be unavailable; do not mask the original exception and let lease expiry recover.
+            log.warn("Failed to record non-ledger op failure; lease expiry will recover opId={} type={}",
+                    op.id(), dbEx.getClass().getSimpleName());
         }
     }
 

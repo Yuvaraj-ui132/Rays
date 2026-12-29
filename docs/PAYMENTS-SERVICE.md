@@ -55,7 +55,7 @@ Implemented in `PaymentStateMachine` (`canTransition(from, to)` and `@Transactio
 
 ## Known Limits
 
-- **No outbound HTTP inside database transactions:** As of `V8`/`V9`, `OutboxRelay`, webhook register/delete, `confirm`, checkout start, capture, auto-capture, and refund all execute HTTP strictly outside DB transactions using leased intent tables. Capture/refund returning `503` remain `PENDING` and may complete later; `NEEDS_REVIEW` ops require admin inspection (`GET /v1/admin/ledger-ops` and `POST /v1/admin/ledger-ops/{id}/retry`). See [docs/DESIGN.md](./DESIGN.md#10-known-limitations).
+- **No outbound HTTP inside database transactions:** As of `V8`/`V9`, `OutboxRelay`, webhook register/delete, `confirm`, checkout start, capture, auto-capture, and refund all execute HTTP strictly outside DB transactions using leased intent tables. Capture/refund returning `503` remain `PENDING` and may complete later; non-ledger-call failures (DB write, account creation, response parsing) also count attempts, apply backoff, and move to `NEEDS_REVIEW` at `max_attempts` (never `FAILED`; lease expiry recovers if the DB is unavailable). `NEEDS_REVIEW` ops can currently **only be retried** (`GET /v1/admin/ledger-ops` and `POST /v1/admin/ledger-ops/{id}/retry`) — there is no way yet to close an operation whose retry can never succeed. See [docs/DESIGN.md](./DESIGN.md#10-known-limitations).
 - **Sandbox reversal approver:** Automatic approval by `rayspay-sandbox-approver` satisfies LedgerGuard's distinct-identity check for test mode only; it is **not** real four-eyes control.
 
 ## Running Tests
