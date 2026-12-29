@@ -91,6 +91,14 @@ payments:
     backoff-base-ms: ${AUTH_DISPATCH_BACKOFF_BASE_MS:500}
     backoff-max-ms: ${AUTH_DISPATCH_BACKOFF_MAX_MS:30000}
     lease-ms: ${AUTH_DISPATCH_LEASE_MS:30000}
+  ledger-ops:
+    enabled: ${LEDGER_OPS_ENABLED:true}
+    interval-ms: ${LEDGER_OPS_INTERVAL_MS:1000}
+    batch-size: ${LEDGER_OPS_BATCH_SIZE:10}
+    max-attempts: ${LEDGER_OPS_MAX_ATTEMPTS:10}
+    backoff-base-ms: ${LEDGER_OPS_BACKOFF_BASE_MS:500}
+    backoff-max-ms: ${LEDGER_OPS_BACKOFF_MAX_MS:30000}
+    lease-ms: ${LEDGER_OPS_LEASE_MS:30000}
   rate-limit:
     ip-per-minute: ${PAYMENTS_RATE_LIMIT_IP_PER_MINUTE:300}
     key-per-minute: ${PAYMENTS_RATE_LIMIT_KEY_PER_MINUTE:60}

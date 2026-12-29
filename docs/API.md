@@ -99,8 +99,7 @@ See **Fee Calculation & Rounding Rule** above for `"merchant"` vs `"customer"` f
 - **Required headers:** `Authorization: Bearer rk_test_xxx`, `Idempotency-Key`
 - **Body:** Optional (empty or `{}`; any unknown fields are rejected with `400`).
 
-```bash
-curl -sS -X POST http://127.0.0.1:8080/v1/payments/5b0c7c7e-2e5a-4f3b-8e2a-6d1a9f0c2e11/capture \
+> **Async retry & `503` behavior:** Capture saves an immutable snapshot in `ledger_ops` (amount, fee, accounts, idempotency key `capture:<paymentId>`) before calling LedgerGuard outside any DB transaction. A **`503 PAYMENT_LEDGER_UNAVAILABLE`** response (`429`, `408`, `5xx`, timeout, or IO error) leaves the op `PENDING` and **it may still complete later** in the background via `LedgerOpWorker` (honouring `Retry-After` when present). Unknown outcomes exhausted past `LEDGER_OPS_MAX_ATTEMPTS` — or unexpected `409` responses — move to `NEEDS_REVIEW` (never `FAILED`), blocking new ops on that payment until inspected and retried by an admin.
   -H "Authorization: Bearer rk_test_xxx" \
   -H "Idempotency-Key: cap-order-1001"
 ```
@@ -131,8 +130,7 @@ Executes a full refund of a `captured` payment via LedgerGuard's two-step revers
 - **Required headers:** `Authorization: Bearer rk_test_xxx`, `Idempotency-Key`
 - **Body:** Optional (empty or `{}`; any unknown fields are rejected with `400`).
 
-```bash
-curl -sS -X POST http://127.0.0.1:8080/v1/payments/5b0c7c7e-2e5a-4f3b-8e2a-6d1a9f0c2e11/refunds \
+> **Async retry & `503` behavior:** Refund saves an immutable snapshot in `ledger_ops` (amount, fee, capture journal ID, reason, idempotency key `refund:<paymentId>`) and checkpoints `reversal_request_id` after step 1 so retries never change the request ID. A **`503 PAYMENT_LEDGER_UNAVAILABLE`** response leaves the op `PENDING` and **it may still complete later** in the background via `LedgerOpWorker`. Unknown outcomes exhausted past `LEDGER_OPS_MAX_ATTEMPTS`, unexpected `409` responses, or permanent errors **after** a reversal request exists move to `NEEDS_REVIEW` (never `FAILED`), blocking new ops on that payment until reviewed by an admin.
   -H "Authorization: Bearer rk_test_xxx" \
   -H "Idempotency-Key: ref-order-1001"
 ```
@@ -266,6 +264,14 @@ Append-only hash-chained log of admin actions and failed admin auth attempts (pr
 - `GET /v1/admin/audit?limit=&before=` — newest-first list (`limit` `1`–`200`, default `50`; optional `before` row id). Each row includes `id`, `at`, `actor`, `action`, `targetType`, `targetId`, `details`, `prevHash`, and `rowHash`.
 - `GET /v1/admin/audit/verify` — recomputes the full SHA-256 chain from the genesis hash and returns `{ "ok": true, "firstBrokenId": null, "count": N }` (or `{ "ok": false, "firstBrokenId": <id>, "count": N }` if broken).
 
+### Admin Ledger Operations — `/v1/admin/ledger-ops`
+
+Inspect and retry unresolved `NEEDS_REVIEW` ledger operations (protected by `X-Admin-Token`, audited in `admin_audit_log`).
+
+- `GET /v1/admin/ledger-ops?status=NEEDS_REVIEW&limit=50` — lists ledger operations filtered by status (`PENDING`, `COMPLETED`, `FAILED`, `NEEDS_REVIEW`; default `NEEDS_REVIEW`, max `limit` `200`).
+- `POST /v1/admin/ledger-ops/{id}/retry` — resets a `NEEDS_REVIEW` op to `PENDING` (`retry_count = 0`, `next_attempt_at = NOW()`) and records `ledger_op.retried` in `admin_audit_log` (`404` if missing, `409` if not `NEEDS_REVIEW`).
+- **Note:** `NEEDS_REVIEW` operations can **only be retried**. There is no way yet to close an operation whose retry can never succeed.
+
 ---
 
 ## Idempotency Rules
@@ -303,8 +309,11 @@ Append-only hash-chained log of admin actions and failed admin auth attempts (pr
 | `429` | `RATE_LIMIT_EXCEEDED` | Per-IP or per-API-key rate limit exceeded (`Retry-After` header set) |
 | `500` | `INTERNAL_ERROR` | Unexpected internal error (details omitted) |
 | `400` | `INVALID_WEBHOOK_URL` | Webhook URL failed validation (scheme, credentials, fragment, length > 2048, or malformed) |
-| `502` | `PAYMENT_LEDGER_REJECTED` | LedgerGuard rejected the request with a `4xx` response |
-| `503` | `PAYMENT_LEDGER_UNAVAILABLE` | LedgerGuard timed out, was unreachable, or returned `5xx` |
+| `502` | `PAYMENT_LEDGER_REJECTED` | LedgerGuard rejected the request with a permanent `4xx` response (or unexpected `409` / error after reversal request moved to `NEEDS_REVIEW`) |
+| `503` | `PAYMENT_LEDGER_UNAVAILABLE` | LedgerGuard timed out, was unreachable, or returned `408`/`429`/`5xx`; capture/refund op remains `PENDING` and **may complete later** in the background |
+| `409` | `CAPTURE_IN_PROGRESS` | Another capture operation is actively leased for this payment (`Retry-After` header set) |
+| `409` | `REFUND_IN_PROGRESS` | Another refund operation is actively leased for this payment (`Retry-After` header set) |
+| `409` | `LEDGER_OP_NEEDS_REVIEW` | An unresolved `NEEDS_REVIEW` ledger operation blocks new operations on this payment (`NEEDS_REVIEW` can currently only be retried via the admin endpoint; there is no close endpoint yet) |
 | `503` | `PAYMENT_PROCESSOR_UNAVAILABLE` | Simulator timed out, was unreachable, or returned non-`200`/`202` |
 | `503` | `WEBHOOK_GATEWAY_UNAVAILABLE` | Hookmend was unreachable or returned an error |
 

@@ -6,7 +6,7 @@ The payments service is a Java 21 / Spring Boot (`4.2.1`) service (package `com.
 
 For HTTP endpoint contracts, `curl` examples, error codes, and idempotency rules, see [docs/API.md](./API.md).
 
-## Schema (`V1`–`V7`)
+## Schema (`V1`–`V9`)
 
 | Table | Key Columns & Database-Enforced Rules |
 | --- | --- |
@@ -21,13 +21,15 @@ For HTTP endpoint contracts, `curl` examples, error codes, and idempotency rules
 | `webhook_endpoints` | Added in `V4`, extended in `V7`: stores merchant webhook URL, `hookmend_source_id`, `hookmend_slug`, `active` flag (one active endpoint per merchant in v1), `schema_status` (`pending`/`provisioned`/`failed`), and `schema_last_error`. |
 | `checkout_sessions` | Added in `V5`: stores hashed 32-byte token (`token_hash` unique), amount, `fee_payer`, `status`, `expires_at`, optional `payment_id`, `success_url`, `cancel_url`, and `client_reference`. |
 | `admin_audit_log` | Added in `V6`: **append-only** SHA-256 hash-chained log (`prev_hash`, `row_hash`) of admin actions and coalesced failed admin auth attempts. Triggers forbid `UPDATE`, `DELETE`, and `TRUNCATE`. |
+| `webhook_sync_ops` & `auth_dispatch_requests` | Added in `V8`: durable leased intent tables for non-transactional Hookmend sync and simulator authorization dispatch (`idempotency_keys.in_progress_until` also added). |
+| `ledger_ops` | Added in `V9`: durable leased intent table for non-transactional capture, auto-capture, and refund with immutable request snapshots, checkpointed `reversal_request_id`, `NEEDS_REVIEW` blocking unique index, and `idempotency_key_row_id` resume support. |
 
 ## LedgerGuard Integration (`v1.0.1`)
 
 - `LedgerJwtSigner` fails closed at startup unless `LEDGER_JWT_SECRET` is at least 32 bytes, and mints 60-second HS256 JWTs with least privilege (`rayspay-payments` for `INGESTION`/`OPS_MAKER`, `rayspay-sandbox-approver` for `OPS_CHECKER`/`SENIOR_CHECKER`).
 - `LedgerClient` uses Java 21 `HttpClient` (connect `2 s`, read `5 s`, no blind retries), maps timeouts/IO/`5xx` to `503 PAYMENT_LEDGER_UNAVAILABLE` and `4xx` to `502 PAYMENT_LEDGER_REJECTED`, and logs only HTTP status and extracted RFC 9457 error slug (never secrets, tokens, or bodies).
 - `LedgerAccountManager` creates global accounts on startup (`RAYSPAY-CLEARING`, `RAYSPAY-FEES`) and merchant accounts lazily on first capture (`RAYSPAY-MERCHANT-<merchantId>`), recovering idempotently on `409 Conflict` by paging `GET /api/v1/accounts`.
-- Capture (`POST /v1/payments/{id}/capture`) and refund (`POST /v1/payments/{id}/refunds`) lock the payment row (`SELECT ... FOR UPDATE`), reuse `IdempotencyHelper`, call LedgerGuard with deterministic keys (`capture:<paymentId>`, `refund:<paymentId>`), and transition via `PaymentStateMachine` in the same local transaction as `payment_events`, `outbox_events`, and `idempotency_keys`.
+- Capture (`POST /v1/payments/{id}/capture`), auto-capture (durably enqueued by `ProcessorEventService`), and refund (`POST /v1/payments/{id}/refunds`) save immutable snapshots in `ledger_ops`, execute all LedgerGuard HTTP calls strictly outside any DB transaction, retry `408`/`429`/`5xx`/timeouts/IO (honouring `Retry-After`), and move exhausted unknown outcomes / unexpected `409`s / permanent errors after reversal request creation to `NEEDS_REVIEW`. A `503` response on capture or refund leaves the op `PENDING` and **may complete later** in the background via `LedgerOpWorker`.
 - `POST /internal/processor-events` is isolated from `AdminTokenFilter` and `MerchantApiKeyFilter`, authenticated solely by `HMAC-SHA256("<timestamp>.<eventId>.<rawBody>")` with `PAYMENTS_PROCESSOR_SECRET` (fail-closed: missing, `< 32` bytes, or `change-me`).
 
 ## Payment State Machine
@@ -53,7 +55,7 @@ Implemented in `PaymentStateMachine` (`canTransition(from, to)` and `@Transactio
 
 ## Known Limits
 
-- **Outbound HTTP calls inside database transactions:** `PaymentApiService` (confirm, capture, refund), `OutboxRelay` (when enabled), `CheckoutInternalService`, and `WebhookEndpointService` (`upsertMerchantSource` during registration and `deactivateSource` during deletion; schema provisioning runs strictly outside any transaction) hold a DB transaction and/or row lock during outbound HTTP calls. Throughput is therefore bounded by the Hikari connection pool size (`16` by default via `PAYMENTS_DB_POOL_SIZE`). See [docs/DESIGN.md](./DESIGN.md#10-known-limitations) for the full table.
+- **No outbound HTTP inside database transactions:** As of `V8`/`V9`, `OutboxRelay`, webhook register/delete, `confirm`, checkout start, capture, auto-capture, and refund all execute HTTP strictly outside DB transactions using leased intent tables. Capture/refund returning `503` remain `PENDING` and may complete later; non-ledger-call failures (DB write, account creation, response parsing) also count attempts, apply backoff, and move to `NEEDS_REVIEW` at `max_attempts` (never `FAILED`; lease expiry recovers if the DB is unavailable). `NEEDS_REVIEW` ops can currently **only be retried** (`GET /v1/admin/ledger-ops` and `POST /v1/admin/ledger-ops/{id}/retry`) — there is no way yet to close an operation whose retry can never succeed. See [docs/DESIGN.md](./DESIGN.md#10-known-limitations).
 - **Sandbox reversal approver:** Automatic approval by `rayspay-sandbox-approver` satisfies LedgerGuard's distinct-identity check for test mode only; it is **not** real four-eyes control.
 
 ## Running Tests

@@ -100,10 +100,15 @@ public class LedgerAccountManager {
         } catch (LedgerClient.LedgerConflictException ex) {
             return ledgerClient.findAccountByCode(code)
                     .map(LedgerClient.LedgerAccount::id)
-                    .orElseThrow(() -> new ApiException(
-                            HttpStatus.SERVICE_UNAVAILABLE,
-                            "PAYMENT_LEDGER_UNAVAILABLE",
-                            "Ledger account conflict could not be resolved"
+                    .orElseThrow(() -> new LedgerClient.LedgerCallException(
+                            HttpStatus.BAD_GATEWAY,
+                            "PAYMENT_LEDGER_REJECTED",
+                            "Ledger account conflict could not be resolved",
+                            false,
+                            true,
+                            409,
+                            null,
+                            "account_409_unresolved"
                     ));
         }
     }
