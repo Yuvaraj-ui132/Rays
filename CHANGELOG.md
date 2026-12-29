@@ -5,6 +5,20 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 > **TEST MODE ONLY — FAKE MONEY.** Never use Rays with real card numbers, real bank accounts, or real funds.
 
+## [0.6.0] - 2026-12-29
+
+### Changed
+- **Non-transactional capture, auto-capture, and refund via durable `ledger_ops` (`#19`, Flyway `V9`):**
+  - Added `ledger_ops` (`V9__ledger_ops.sql`) with partial unique index `uq_ledger_ops_payment_blocking` (`WHERE status IN ('PENDING', 'NEEDS_REVIEW')`), lease columns (`locked_by`, `locked_until`), immutable claim-time request snapshot (account IDs persisted before posting, `amount_paise`, `fee_paise`, `total_paise`, `net_to_merchant_paise`, `fee_payer`, `currency`, `ledger_idempotency_key`, `reason`), `idempotency_key_row_id`, and checkpointed `reversal_request_id`.
+  - Moved all LedgerGuard HTTP calls for capture, auto-capture (`ProcessorEventService` enqueues inside commit TX), and refund strictly outside PostgreSQL transactions via `LedgerOpService`, `LedgerOpWorker` (with linearizable batch lease renewal), and `LedgerOpScheduler`.
+  - Reused `IdempotencyHelper`'s `in_progress_until` crash-window resume logic for `capture` and `refund` (`409 IDEMPOTENCY_IN_PROGRESS` while active, safe resume after expiry for the same hash, `422 IDEMPOTENCY_KEY_REUSED` for a different hash).
+  - Retries `429`, `408`, timeouts, IO errors, and `5xx` (honouring `Retry-After` delta-seconds and RFC 1123 HTTP-date). Capture/refund calls returning `503 PAYMENT_LEDGER_UNAVAILABLE` remain `PENDING` and may complete later in the background.
+  - Unknown outcomes **never** become `FAILED`: exhausted `max_attempts`, unexpected `409`s, permanent errors after `reversal_request_id` exists, and repeated non-ledger-call failures (DB write, account creation, response parsing) count attempts, apply backoff, and move to `NEEDS_REVIEW`, keeping the payment blocked until reviewed. Added audited admin endpoints `GET /v1/admin/ledger-ops` and `POST /v1/admin/ledger-ops/{id}/retry` (`ledger_op.retried`). If the DB itself is unavailable while recording failure, lease expiry recovers the op.
+  - No `by-reference` lookup endpoints added in LedgerGuard.
+
+### Limitations
+- `NEEDS_REVIEW` operations can currently **only be retried**; there is no endpoint yet to close or dismiss an operation whose retry can never succeed.
+
 ## [0.5.0] - 2026-12-29
 
 ### Fixed
