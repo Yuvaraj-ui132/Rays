@@ -9,6 +9,7 @@ import com.rays.payments.domain.PaymentEntity;
 import com.rays.payments.domain.PaymentRepository;
 import com.rays.payments.domain.PaymentStateMachine;
 import com.rays.payments.domain.PaymentStatus;
+import com.rays.payments.merchant.AdminAuditLogService;
 import com.rays.payments.webhook.OutboxRelay;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,8 +50,18 @@ public class LedgerOpService {
     public static final String STATUS_COMPLETED = "COMPLETED";
     public static final String STATUS_FAILED = "FAILED";
     public static final String STATUS_NEEDS_REVIEW = "NEEDS_REVIEW";
+    public static final String STATUS_CLOSED = "CLOSED";
     public static final String OP_CAPTURE = "CAPTURE";
     public static final String OP_REFUND = "REFUND";
+
+    private static final String ADMIN_VIEW_COLUMNS =
+            """
+            id, payment_id, op_type, status, actor, reason, ledger_idempotency_key,
+            amount_paise, fee_paise, total_paise, net_to_merchant_paise, fee_payer, currency,
+            capture_journal_id, reversal_request_id, ledger_journal_id,
+            retry_count, max_attempts, next_attempt_at, last_error,
+            closed_at, closed_by, close_reason, created_at, updated_at
+            """;
 
     private final JdbcTemplate jdbcTemplate;
     private final TransactionTemplate transactionTemplate;
@@ -59,6 +70,7 @@ public class LedgerOpService {
     private final LedgerAccountManager ledgerAccountManager;
     private final LedgerClient ledgerClient;
     private final IdempotencyHelper idempotencyHelper;
+    private final AdminAuditLogService auditLogService;
     private final ObjectMapper objectMapper;
     private final int defaultMaxAttempts;
     private final long backoffBaseMs;
@@ -74,6 +86,7 @@ public class LedgerOpService {
             LedgerAccountManager ledgerAccountManager,
             LedgerClient ledgerClient,
             IdempotencyHelper idempotencyHelper,
+            AdminAuditLogService auditLogService,
             ObjectMapper objectMapper,
             PaymentsProperties properties) {
         this.jdbcTemplate = jdbcTemplate;
@@ -83,6 +96,7 @@ public class LedgerOpService {
         this.ledgerAccountManager = ledgerAccountManager;
         this.ledgerClient = ledgerClient;
         this.idempotencyHelper = idempotencyHelper;
+        this.auditLogService = auditLogService;
         this.objectMapper = objectMapper;
         PaymentsProperties.LedgerOpsProps cfg = properties.getLedgerOps();
         this.defaultMaxAttempts = Math.max(1, cfg.getMaxAttempts());
@@ -516,40 +530,8 @@ public class LedgerOpService {
         int clamped = Math.min(Math.max(limit, 1), 200);
         String effectiveStatus = (statusFilter == null || statusFilter.isBlank()) ? STATUS_NEEDS_REVIEW : statusFilter.trim().toUpperCase();
         return jdbcTemplate.query(
-                """
-                SELECT id, payment_id, op_type, status, actor, reason, ledger_idempotency_key,
-                       amount_paise, fee_paise, total_paise, net_to_merchant_paise, fee_payer, currency,
-                       capture_journal_id, reversal_request_id, ledger_journal_id,
-                       retry_count, max_attempts, next_attempt_at, last_error, created_at, updated_at
-                FROM ledger_ops
-                WHERE status = ?
-                ORDER BY created_at DESC, id DESC
-                LIMIT ?
-                """,
-                (rs, rowNum) -> new AdminLedgerOpView(
-                        rs.getObject("id", UUID.class),
-                        rs.getObject("payment_id", UUID.class),
-                        rs.getString("op_type"),
-                        rs.getString("status"),
-                        rs.getString("actor"),
-                        rs.getString("reason"),
-                        rs.getString("ledger_idempotency_key"),
-                        rs.getLong("amount_paise"),
-                        rs.getLong("fee_paise"),
-                        rs.getLong("total_paise"),
-                        rs.getLong("net_to_merchant_paise"),
-                        rs.getString("fee_payer"),
-                        rs.getString("currency").trim(),
-                        rs.getObject("capture_journal_id", UUID.class),
-                        rs.getObject("reversal_request_id", UUID.class),
-                        rs.getObject("ledger_journal_id", UUID.class),
-                        rs.getInt("retry_count"),
-                        rs.getInt("max_attempts"),
-                        rs.getTimestamp("next_attempt_at").toInstant(),
-                        rs.getString("last_error"),
-                        rs.getTimestamp("created_at").toInstant(),
-                        rs.getTimestamp("updated_at").toInstant()
-                ),
+                "SELECT " + ADMIN_VIEW_COLUMNS + " FROM ledger_ops WHERE status = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+                LedgerOpService::mapAdminView,
                 effectiveStatus, clamped
         );
     }
@@ -579,40 +561,109 @@ public class LedgerOpService {
                     Timestamp.from(now), Timestamp.from(now), opId
             );
             return jdbcTemplate.queryForObject(
-                    """
-                    SELECT id, payment_id, op_type, status, actor, reason, ledger_idempotency_key,
-                           amount_paise, fee_paise, total_paise, net_to_merchant_paise, fee_payer, currency,
-                           capture_journal_id, reversal_request_id, ledger_journal_id,
-                           retry_count, max_attempts, next_attempt_at, last_error, created_at, updated_at
-                    FROM ledger_ops WHERE id = ?
-                    """,
-                    (rs, rowNum) -> new AdminLedgerOpView(
-                            rs.getObject("id", UUID.class),
-                            rs.getObject("payment_id", UUID.class),
-                            rs.getString("op_type"),
-                            rs.getString("status"),
-                            rs.getString("actor"),
-                            rs.getString("reason"),
-                            rs.getString("ledger_idempotency_key"),
-                            rs.getLong("amount_paise"),
-                            rs.getLong("fee_paise"),
-                            rs.getLong("total_paise"),
-                            rs.getLong("net_to_merchant_paise"),
-                            rs.getString("fee_payer"),
-                            rs.getString("currency").trim(),
-                            rs.getObject("capture_journal_id", UUID.class),
-                            rs.getObject("reversal_request_id", UUID.class),
-                            rs.getObject("ledger_journal_id", UUID.class),
-                            rs.getInt("retry_count"),
-                            rs.getInt("max_attempts"),
-                            rs.getTimestamp("next_attempt_at").toInstant(),
-                            rs.getString("last_error"),
-                            rs.getTimestamp("created_at").toInstant(),
-                            rs.getTimestamp("updated_at").toInstant()
-                    ),
+                    "SELECT " + ADMIN_VIEW_COLUMNS + " FROM ledger_ops WHERE id = ?",
+                    LedgerOpService::mapAdminView,
                     opId
             );
         });
+    }
+
+    /**
+     * Atomically transitions a {@code NEEDS_REVIEW} ledger op to {@code CLOSED} (unblocking the
+     * payment) and records a {@code ledger_op.closed} entry in {@code admin_audit_log}.
+     * Does not call LedgerGuard and does not mutate {@code payments.status}.
+     */
+    public AdminLedgerOpView closeNeedsReviewOp(UUID opId, String rawReason, String actor) {
+        String trimmedReason = rawReason == null ? "" : rawReason.trim();
+        if (trimmedReason.isEmpty()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_REQUEST",
+                    "A non-blank reason is required to close a NEEDS_REVIEW ledger operation");
+        }
+        if (trimmedReason.length() > 500) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_REQUEST",
+                    "Close reason must be at most 500 characters");
+        }
+        String effectiveActor = (actor == null || actor.isBlank()) ? "admin" : actor.trim();
+        Instant now = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
+
+        return transactionTemplate.execute(status -> {
+            List<AdminLedgerOpView> rows = jdbcTemplate.query(
+                    "SELECT " + ADMIN_VIEW_COLUMNS + " FROM ledger_ops WHERE id = ? FOR UPDATE",
+                    LedgerOpService::mapAdminView,
+                    opId
+            );
+            if (rows.isEmpty()) {
+                throw new ApiException(HttpStatus.NOT_FOUND, "NOT_FOUND", "Ledger operation not found");
+            }
+            AdminLedgerOpView existing = rows.getFirst();
+            if (!STATUS_NEEDS_REVIEW.equals(existing.status())) {
+                throw new ApiException(HttpStatus.CONFLICT, "INVALID_LEDGER_OP_STATE",
+                        "Only NEEDS_REVIEW ledger operations can be closed");
+            }
+            jdbcTemplate.update(
+                    """
+                    UPDATE ledger_ops
+                    SET status = 'CLOSED', closed_at = ?, closed_by = ?, close_reason = ?,
+                        locked_by = NULL, locked_until = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    Timestamp.from(now), effectiveActor, trimmedReason, Timestamp.from(now), opId
+            );
+            Map<String, Object> auditDetails = new LinkedHashMap<>();
+            auditDetails.put("paymentId", existing.paymentId().toString());
+            auditDetails.put("opType", existing.opType());
+            auditDetails.put("ledgerIdempotencyKey", existing.ledgerIdempotencyKey());
+            auditDetails.put("closeReason", trimmedReason);
+            if (existing.reversalRequestId() != null) {
+                auditDetails.put("reversalRequestId", existing.reversalRequestId().toString());
+            }
+            if (existing.lastError() != null) {
+                auditDetails.put("lastError", existing.lastError());
+            }
+            auditLogService.record(
+                    effectiveActor,
+                    "ledger_op.closed",
+                    "ledger_op",
+                    opId.toString(),
+                    auditDetails
+            );
+            return jdbcTemplate.queryForObject(
+                    "SELECT " + ADMIN_VIEW_COLUMNS + " FROM ledger_ops WHERE id = ?",
+                    LedgerOpService::mapAdminView,
+                    opId
+            );
+        });
+    }
+
+    private static AdminLedgerOpView mapAdminView(ResultSet rs, int rowNum) throws SQLException {
+        Timestamp closedAt = rs.getTimestamp("closed_at");
+        return new AdminLedgerOpView(
+                rs.getObject("id", UUID.class),
+                rs.getObject("payment_id", UUID.class),
+                rs.getString("op_type"),
+                rs.getString("status"),
+                rs.getString("actor"),
+                rs.getString("reason"),
+                rs.getString("ledger_idempotency_key"),
+                rs.getLong("amount_paise"),
+                rs.getLong("fee_paise"),
+                rs.getLong("total_paise"),
+                rs.getLong("net_to_merchant_paise"),
+                rs.getString("fee_payer"),
+                rs.getString("currency").trim(),
+                rs.getObject("capture_journal_id", UUID.class),
+                rs.getObject("reversal_request_id", UUID.class),
+                rs.getObject("ledger_journal_id", UUID.class),
+                rs.getInt("retry_count"),
+                rs.getInt("max_attempts"),
+                rs.getTimestamp("next_attempt_at").toInstant(),
+                rs.getString("last_error"),
+                closedAt == null ? null : closedAt.toInstant(),
+                rs.getString("closed_by"),
+                rs.getString("close_reason"),
+                rs.getTimestamp("created_at").toInstant(),
+                rs.getTimestamp("updated_at").toInstant()
+        );
     }
 
     public String buildStoredResponseJson(LedgerOpRow op, PaymentEntity payment) {
@@ -740,6 +791,9 @@ public class LedgerOpService {
             int maxAttempts,
             Instant nextAttemptAt,
             String lastError,
+            Instant closedAt,
+            String closedBy,
+            String closeReason,
             Instant createdAt,
             Instant updatedAt
     ) {

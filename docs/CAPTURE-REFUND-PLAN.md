@@ -27,7 +27,7 @@ Keeps the 5 public `payments.status` values (`created`, `authorized`, `captured`
 | `payment_id` | `UUID NOT NULL REFERENCES payments(id)` | Target payment |
 | `idempotency_key_row_id` | `UUID` | Optional link to `idempotency_keys.id` (null for auto-capture); enables PR #17 `in_progress_until` crash-window resume |
 | `op_type` | `VARCHAR(16)` | `'CAPTURE'` or `'REFUND'` |
-| `status` | `VARCHAR(20)` | `'PENDING'`, `'COMPLETED'`, `'FAILED'`, or `'NEEDS_REVIEW'` |
+| `status` | `VARCHAR(20)` | `'PENDING'`, `'COMPLETED'`, `'FAILED'`, `'NEEDS_REVIEW'`, or `'CLOSED'` (`V10`) |
 | `actor`, `reason` | `VARCHAR(128)`, `VARCHAR(500)` | Saved at claim time |
 | `ledger_idempotency_key` | `VARCHAR(128) NOT NULL` | `capture:<paymentId>` or `refund:<paymentId>`, saved at claim time |
 | `amount_paise`, `fee_paise`, `total_paise`, `net_to_merchant_paise` | `BIGINT NOT NULL` | Snapshot saved at claim time — retries **always** send these exact saved values even if fee rules change |
@@ -62,7 +62,7 @@ Partial unique index:
 
 - `GET /v1/admin/ledger-ops?status=NEEDS_REVIEW&limit=50` — lists ops (default `NEEDS_REVIEW`, safe metadata only; never secrets/tokens).
 - `POST /v1/admin/ledger-ops/{id}/retry` — transitions `NEEDS_REVIEW` → `PENDING` (`retry_count = 0`, `next_attempt_at = NOW()`, clears lease) and writes `ledger_op.retried` to `admin_audit_log`.
-- **Limitation:** `NEEDS_REVIEW` operations can **only be retried**. There is no way yet to close or dismiss a `NEEDS_REVIEW` operation whose retry can never succeed.
+- `POST /v1/admin/ledger-ops/{id}/close` — body `{ "reason": "..." }` (required, non-blank, max 500 chars). Atomically transitions `NEEDS_REVIEW` → `CLOSED` (recording `closed_at`, `closed_by`, `close_reason` and writing `ledger_op.closed` to `admin_audit_log`). Unblocks `uq_ledger_ops_payment_blocking` without calling LedgerGuard or mutating `payments.status`; operators must verify LedgerGuard state before closing. Replaying the closed op's original `Idempotency-Key` returns `409 LEDGER_OP_CLOSED`.
 
 ## 6. Idempotency & Crash-Window Semantics
 

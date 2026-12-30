@@ -841,6 +841,135 @@ class LedgerOpsNonTransactionalIT {
                 "SELECT status FROM payments WHERE id = ?", String.class, pParse)).isEqualTo("captured");
     }
 
+    @Test
+    void closeNeedsReviewOpRequiresReasonAuditsUnblocksPaymentAndRejectsInvalidStatesAndKeyReplay() throws Exception {
+        MerchantCreds m = bootstrapMerchant();
+        UUID p = createPayment(m, 5100L, "manual");
+        authorize(p);
+
+        // Move a capture op into NEEDS_REVIEW via unexpected 409
+        String origKey = "close-orig-" + UUID.randomUUID();
+        JOURNAL_OVERRIDE_STATUS.set(409);
+        mockMvc.perform(post("/v1/payments/" + p + "/capture")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, origKey))
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.code").value("PAYMENT_LEDGER_REJECTED"));
+        JOURNAL_OVERRIDE_STATUS.set(0);
+
+        UUID opId = jdbcTemplate.queryForObject(
+                "SELECT id FROM ledger_ops WHERE payment_id = ? AND status = 'NEEDS_REVIEW'", UUID.class, p);
+
+        // Missing admin token -> 401
+        mockMvc.perform(post("/v1/admin/ledger-ops/" + opId + "/close")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"Should fail without token\"}"))
+                .andExpect(status().isUnauthorized());
+
+        // Blank reason -> 400 INVALID_REQUEST (op stays NEEDS_REVIEW)
+        mockMvc.perform(post("/v1/admin/ledger-ops/" + opId + "/close")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"   \"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM ledger_ops WHERE id = ?", String.class, opId)).isEqualTo("NEEDS_REVIEW");
+
+        // Missing op ID -> 404 NOT_FOUND
+        mockMvc.perform(post("/v1/admin/ledger-ops/" + UUID.randomUUID() + "/close")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"Missing op check\"}"))
+                .andExpect(status().isNotFound());
+
+        // Closing a PENDING op -> 409 INVALID_LEDGER_OP_STATE
+        UUID pPending = createPayment(m, 5200L, "manual");
+        authorize(pPending);
+        UUID pendingOpId = UUID.randomUUID();
+        Instant now = Instant.now();
+        jdbcTemplate.update(
+                """
+                INSERT INTO ledger_ops (
+                    id, payment_id, op_type, status, actor, reason, ledger_idempotency_key,
+                    amount_paise, fee_paise, total_paise, net_to_merchant_paise, fee_payer, currency,
+                    retry_count, max_attempts, next_attempt_at, created_at, updated_at
+                )
+                VALUES (?, ?, 'CAPTURE', 'PENDING', 'test', 'Pending op', ?,
+                        5200, 104, 5200, 5096, 'merchant', 'INR',
+                        0, 2, ?, ?, ?)
+                """,
+                pendingOpId, pPending, "capture:" + pPending,
+                Timestamp.from(now.plusSeconds(60)), Timestamp.from(now), Timestamp.from(now)
+        );
+        mockMvc.perform(post("/v1/admin/ledger-ops/" + pendingOpId + "/close")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"Cannot close pending\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("INVALID_LEDGER_OP_STATE"));
+
+        // Close NEEDS_REVIEW op with valid reason -> 200 CLOSED, audited, payments.status untouched
+        String closeReason = "Verified manually in LedgerGuard: no journal posted";
+        mockMvc.perform(post("/v1/admin/ledger-ops/" + opId + "/close")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"" + closeReason + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CLOSED"))
+                .andExpect(jsonPath("$.closedBy").value("admin"))
+                .andExpect(jsonPath("$.closeReason").value(closeReason))
+                .andExpect(jsonPath("$.closedAt").isNotEmpty());
+
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM payments WHERE id = ?", String.class, p)).isEqualTo("authorized");
+
+        // Appears in GET /v1/admin/ledger-ops?status=CLOSED
+        MvcResult closedList = mockMvc.perform(get("/v1/admin/ledger-ops?status=CLOSED")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN))
+                .andExpect(status().isOk())
+                .andReturn();
+        assertThat(closedList.getResponse().getContentAsString()).contains(opId.toString());
+
+        // Audit row recorded atomically and hash chain remains valid
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM admin_audit_log WHERE action = 'ledger_op.closed' AND target_id = ?",
+                Integer.class, opId.toString())).isEqualTo(1);
+        mockMvc.perform(get("/v1/admin/audit/verify")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ok").value(true));
+
+        // Repeat /close or /retry on CLOSED op -> 409 INVALID_LEDGER_OP_STATE
+        mockMvc.perform(post("/v1/admin/ledger-ops/" + opId + "/close")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"Double close\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("INVALID_LEDGER_OP_STATE"));
+        mockMvc.perform(post("/v1/admin/ledger-ops/" + opId + "/retry")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("INVALID_LEDGER_OP_STATE"));
+
+        // Replaying the original Idempotency-Key after expiry -> 409 LEDGER_OP_CLOSED (never silently re-runs)
+        jdbcTemplate.update(
+                "UPDATE idempotency_keys SET in_progress_until = ? WHERE merchant_id = ? AND key = ?",
+                Timestamp.from(Instant.now().minusSeconds(2)), m.id(), origKey);
+        mockMvc.perform(post("/v1/payments/" + p + "/capture")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, origKey))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("LEDGER_OP_CLOSED"));
+
+        // A NEW Idempotency-Key is no longer blocked by uq_ledger_ops_payment_blocking and completes cleanly
+        mockMvc.perform(post("/v1/payments/" + p + "/capture")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey())
+                        .header(PaymentController.IDEMPOTENCY_KEY_HEADER, "close-new-" + UUID.randomUUID()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("captured"));
+    }
+
     private int countIdleInTransactionDirect() throws Exception {
         try (Connection conn = DriverManager.getConnection(
                 POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
