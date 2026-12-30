@@ -485,6 +485,10 @@ public class PaymentApiService {
                         throw new ApiException(HttpStatus.CONFLICT, "LEDGER_OP_NEEDS_REVIEW",
                                 "Ledger operation for this payment requires admin review");
                     }
+                    if (LedgerOpService.STATUS_CLOSED.equals(prev.status())) {
+                        throw new ApiException(HttpStatus.CONFLICT, "LEDGER_OP_CLOSED",
+                                "Ledger operation for this Idempotency-Key was closed by an admin");
+                    }
                     if (LedgerOpService.STATUS_PENDING.equals(prev.status())) {
                         if (prev.lockedUntil() != null && prev.lockedUntil().isAfter(now)) {
                             throw new ApiException(HttpStatus.CONFLICT, "IDEMPOTENCY_IN_PROGRESS",

@@ -266,11 +266,11 @@ Append-only hash-chained log of admin actions and failed admin auth attempts (pr
 
 ### Admin Ledger Operations — `/v1/admin/ledger-ops`
 
-Inspect and retry unresolved `NEEDS_REVIEW` ledger operations (protected by `X-Admin-Token`, audited in `admin_audit_log`).
+Inspect, retry, and close unresolved `NEEDS_REVIEW` ledger operations (protected by `X-Admin-Token`, audited in `admin_audit_log`).
 
-- `GET /v1/admin/ledger-ops?status=NEEDS_REVIEW&limit=50` — lists ledger operations filtered by status (`PENDING`, `COMPLETED`, `FAILED`, `NEEDS_REVIEW`; default `NEEDS_REVIEW`, max `limit` `200`).
+- `GET /v1/admin/ledger-ops?status=NEEDS_REVIEW&limit=50` — lists ledger operations filtered by status (`PENDING`, `COMPLETED`, `FAILED`, `NEEDS_REVIEW`, `CLOSED`; default `NEEDS_REVIEW`, max `limit` `200`).
 - `POST /v1/admin/ledger-ops/{id}/retry` — resets a `NEEDS_REVIEW` op to `PENDING` (`retry_count = 0`, `next_attempt_at = NOW()`) and records `ledger_op.retried` in `admin_audit_log` (`404` if missing, `409` if not `NEEDS_REVIEW`).
-- **Note:** `NEEDS_REVIEW` operations can **only be retried**. There is no way yet to close an operation whose retry can never succeed.
+- `POST /v1/admin/ledger-ops/{id}/close` — body `{ "reason": "..." }` (required, non-blank, max 500 chars). Atomically moves a `NEEDS_REVIEW` op to `CLOSED`, sets `closedAt`/`closedBy`/`closeReason`, and records `ledger_op.closed` in `admin_audit_log` (`400` invalid reason, `404` missing, `409` if not `NEEDS_REVIEW`). **Does not call LedgerGuard or mutate `payments.status`** — operators must verify LedgerGuard state before closing. Replaying the closed op's original `Idempotency-Key` returns `409 LEDGER_OP_CLOSED`.
 
 ---
 
@@ -313,7 +313,8 @@ Inspect and retry unresolved `NEEDS_REVIEW` ledger operations (protected by `X-A
 | `503` | `PAYMENT_LEDGER_UNAVAILABLE` | LedgerGuard timed out, was unreachable, or returned `408`/`429`/`5xx`; capture/refund op remains `PENDING` and **may complete later** in the background |
 | `409` | `CAPTURE_IN_PROGRESS` | Another capture operation is actively leased for this payment (`Retry-After` header set) |
 | `409` | `REFUND_IN_PROGRESS` | Another refund operation is actively leased for this payment (`Retry-After` header set) |
-| `409` | `LEDGER_OP_NEEDS_REVIEW` | An unresolved `NEEDS_REVIEW` ledger operation blocks new operations on this payment (`NEEDS_REVIEW` can currently only be retried via the admin endpoint; there is no close endpoint yet) |
+| `409` | `LEDGER_OP_NEEDS_REVIEW` | An unresolved `NEEDS_REVIEW` ledger operation blocks new operations on this payment until an admin retries (`POST /v1/admin/ledger-ops/{id}/retry`) or closes (`POST /v1/admin/ledger-ops/{id}/close`) it |
+| `409` | `LEDGER_OP_CLOSED` | The `Idempotency-Key` belongs to a `NEEDS_REVIEW` ledger operation that an admin closed |
 | `503` | `PAYMENT_PROCESSOR_UNAVAILABLE` | Simulator timed out, was unreachable, or returned non-`200`/`202` |
 | `503` | `WEBHOOK_GATEWAY_UNAVAILABLE` | Hookmend was unreachable or returned an error |
 

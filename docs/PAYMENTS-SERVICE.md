@@ -22,7 +22,7 @@ For HTTP endpoint contracts, `curl` examples, error codes, and idempotency rules
 | `checkout_sessions` | Added in `V5`: stores hashed 32-byte token (`token_hash` unique), amount, `fee_payer`, `status`, `expires_at`, optional `payment_id`, `success_url`, `cancel_url`, and `client_reference`. |
 | `admin_audit_log` | Added in `V6`: **append-only** SHA-256 hash-chained log (`prev_hash`, `row_hash`) of admin actions and coalesced failed admin auth attempts. Triggers forbid `UPDATE`, `DELETE`, and `TRUNCATE`. |
 | `webhook_sync_ops` & `auth_dispatch_requests` | Added in `V8`: durable leased intent tables for non-transactional Hookmend sync and simulator authorization dispatch (`idempotency_keys.in_progress_until` also added). |
-| `ledger_ops` | Added in `V9`: durable leased intent table for non-transactional capture, auto-capture, and refund with immutable request snapshots, checkpointed `reversal_request_id`, `NEEDS_REVIEW` blocking unique index, and `idempotency_key_row_id` resume support. |
+| `ledger_ops` | Added in `V9` (extended in `V10` with `CLOSED`, `closed_at`, `closed_by`, `close_reason`): durable leased intent table for non-transactional capture, auto-capture, and refund with immutable request snapshots, checkpointed `reversal_request_id`, `NEEDS_REVIEW` blocking unique index, and `idempotency_key_row_id` resume support. |
 
 ## LedgerGuard Integration (`v1.0.1`)
 
@@ -55,7 +55,7 @@ Implemented in `PaymentStateMachine` (`canTransition(from, to)` and `@Transactio
 
 ## Known Limits
 
-- **No outbound HTTP inside database transactions:** As of `V8`/`V9`, `OutboxRelay`, webhook register/delete, `confirm`, checkout start, capture, auto-capture, and refund all execute HTTP strictly outside DB transactions using leased intent tables. Capture/refund returning `503` remain `PENDING` and may complete later; non-ledger-call failures (DB write, account creation, response parsing) also count attempts, apply backoff, and move to `NEEDS_REVIEW` at `max_attempts` (never `FAILED`; lease expiry recovers if the DB is unavailable). `NEEDS_REVIEW` ops can currently **only be retried** (`GET /v1/admin/ledger-ops` and `POST /v1/admin/ledger-ops/{id}/retry`) — there is no way yet to close an operation whose retry can never succeed. See [docs/DESIGN.md](./DESIGN.md#10-known-limitations).
+- **No outbound HTTP inside database transactions:** As of `V8`/`V9`/`V10`, `OutboxRelay`, webhook register/delete, `confirm`, checkout start, capture, auto-capture, and refund all execute HTTP strictly outside DB transactions using leased intent tables. Capture/refund returning `503` remain `PENDING` and may complete later; non-ledger-call failures (DB write, account creation, response parsing) also count attempts, apply backoff, and move to `NEEDS_REVIEW` at `max_attempts` (never `FAILED`; lease expiry recovers if the DB is unavailable). `NEEDS_REVIEW` ops can be inspected, retried, or closed with an audited reason (`GET /v1/admin/ledger-ops`, `POST /v1/admin/ledger-ops/{id}/retry`, `POST /v1/admin/ledger-ops/{id}/close`; closing does not call LedgerGuard or mutate `payments.status`). See [docs/DESIGN.md](./DESIGN.md#10-known-limitations).
 - **Sandbox reversal approver:** Automatic approval by `rayspay-sandbox-approver` satisfies LedgerGuard's distinct-identity check for test mode only; it is **not** real four-eyes control.
 
 ## Running Tests
