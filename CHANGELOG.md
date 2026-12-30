@@ -5,6 +5,17 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 > **TEST MODE ONLY — FAKE MONEY.** Never use Rays with real card numbers, real bank accounts, or real funds.
 
+## [0.6.1] - 2026-12-30
+
+### Security
+- **Patch `CVE-2026-124747` in Node runtime images (`#21`):** upgraded Alpine `busybox`, `busybox-binsh`, and `ssl_client` (`1.38.0-r9 -> 1.38.0-r13`) via `apk upgrade --no-cache` in `services/simulator/Dockerfile` and `services/checkout/Dockerfile`.
+
+### Added
+- **Audited admin close endpoint for `NEEDS_REVIEW` `ledger_ops` (`#21`, Flyway `V10`):**
+  - Added `V10__ledger_ops_close.sql` extending `ledger_ops_status_check` with `'CLOSED'` and adding `closed_at`, `closed_by`, and `close_reason`.
+  - Added `POST /v1/admin/ledger-ops/{id}/close` (`X-Admin-Token`, required non-blank `reason` <= 500 chars). Atomically transitions `NEEDS_REVIEW -> CLOSED` (unblocking the payment) and writes `ledger_op.closed` to `admin_audit_log`. Does not call LedgerGuard or mutate `payments.status`.
+  - Replaying the closed op's original `Idempotency-Key` returns `409 LEDGER_OP_CLOSED`.
+
 ## [0.6.0] - 2026-12-29
 
 ### Changed
