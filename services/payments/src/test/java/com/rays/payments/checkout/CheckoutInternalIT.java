@@ -291,4 +291,78 @@ class CheckoutInternalIT {
         assertThat(objectMapper.readTree(pay2.getResponse().getContentAsString()).get("code").asString())
                 .isEqualTo("DUPLICATE_MERCHANT_REFERENCE");
     }
+
+    @Test
+    void disabledMerchantBlocksOpenCheckoutLookupStatusAndPayButAllowsExistingPaymentReplay() throws Exception {
+        // 1) Open unpaid session: once merchant is disabled, lookup/status/pay all return 404
+        MvcResult mRes = mockMvc.perform(post("/internal/merchants")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Disable Me " + UUID.randomUUID() + "\"}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        JsonNode mJson = objectMapper.readTree(mRes.getResponse().getContentAsString());
+        UUID merchantId = UUID.fromString(mJson.get("merchantId").asString());
+        String apiKey = mJson.get("apiKey").asString();
+
+        MvcResult openRes = mockMvc.perform(post("/v1/checkout/sessions")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + apiKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"amount\":6000,\"currency\":\"INR\",\"fee_payer\":\"merchant\"}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        JsonNode openJson = objectMapper.readTree(openRes.getResponse().getContentAsString());
+        UUID openSessionId = UUID.fromString(openJson.get("id").asString());
+        String openToken = openJson.get("url").asString().substring(openJson.get("url").asString().lastIndexOf('/') + 1);
+
+        // Also create a second session and start paying it BEFORE disabling the merchant
+        MvcResult paidRes = mockMvc.perform(post("/v1/checkout/sessions")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + apiKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"amount\":4000,\"currency\":\"INR\",\"fee_payer\":\"merchant\"}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        JsonNode paidJson = objectMapper.readTree(paidRes.getResponse().getContentAsString());
+        String paidToken = paidJson.get("url").asString().substring(paidJson.get("url").asString().lastIndexOf('/') + 1);
+        MvcResult firstPay = signedPost("/internal/checkout/pay",
+                "{\"token\":\"" + paidToken + "\",\"method\":\"card\",\"outcome\":\"approve\"}");
+        assertThat(firstPay.getResponse().getStatus()).isEqualTo(202);
+
+        // Sanity: unpaid session is visible while merchant is active
+        assertThat(signedPost("/internal/checkout/lookup", "{\"token\":\"" + openToken + "\"}")
+                .getResponse().getStatus()).isEqualTo(200);
+
+        // Disable the merchant
+        mockMvc.perform(post("/v1/admin/merchants/" + merchantId + "/disable")
+                        .header(AdminTokenFilter.ADMIN_TOKEN_HEADER, ADMIN_TOKEN))
+                .andExpect(status().isOk());
+
+        int simCallsBefore = SIM_CALLS.get();
+
+        // Open unpaid session is now blocked (404) on lookup, status, and pay
+        assertThat(signedPost("/internal/checkout/lookup", "{\"token\":\"" + openToken + "\"}")
+                .getResponse().getStatus()).isEqualTo(404);
+        assertThat(signedPost("/internal/checkout/status", "{\"token\":\"" + openToken + "\"}")
+                .getResponse().getStatus()).isEqualTo(404);
+        assertThat(signedPost("/internal/checkout/pay",
+                "{\"token\":\"" + openToken + "\",\"method\":\"card\",\"outcome\":\"approve\"}")
+                .getResponse().getStatus()).isEqualTo(404);
+
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT payment_id FROM checkout_sessions WHERE id = ?", UUID.class, openSessionId)).isNull();
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM payments WHERE merchant_id = ?", Integer.class, merchantId)).isEqualTo(1);
+        assertThat(SIM_CALLS.get()).isEqualTo(simCallsBefore);
+
+        // Already-submitted session remains viewable and replays truthfully without creating a second payment
+        assertThat(signedPost("/internal/checkout/lookup", "{\"token\":\"" + paidToken + "\"}")
+                .getResponse().getStatus()).isEqualTo(200);
+        assertThat(signedPost("/internal/checkout/status", "{\"token\":\"" + paidToken + "\"}")
+                .getResponse().getStatus()).isEqualTo(200);
+        MvcResult replayPay = signedPost("/internal/checkout/pay",
+                "{\"token\":\"" + paidToken + "\",\"method\":\"card\",\"outcome\":\"approve\"}");
+        assertThat(replayPay.getResponse().getStatus()).isEqualTo(200);
+        assertThat(objectMapper.readTree(replayPay.getResponse().getContentAsString()).get("replayed").asBoolean()).isTrue();
+        assertThat(SIM_CALLS.get()).isEqualTo(simCallsBefore);
+    }
 }

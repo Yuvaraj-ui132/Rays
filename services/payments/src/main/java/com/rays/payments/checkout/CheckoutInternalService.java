@@ -65,33 +65,41 @@ public class CheckoutInternalService {
                 SELECT s.id, s.status, s.amount_paise, s.currency, s.fee_payer, s.expires_at,
                        s.payment_id, s.success_url, s.cancel_url, s.client_reference,
                        COALESCE(NULLIF(TRIM(m.display_name), ''), m.name) AS merchant_display_name,
+                       m.disabled_at AS merchant_disabled_at,
                        p.status AS payment_status, p.failure_reason
                 FROM checkout_sessions s
                 JOIN merchants m ON m.id = s.merchant_id
                 LEFT JOIN payments p ON p.id = s.payment_id
                 WHERE s.token_hash = ?
                 """,
-                (rs, rowNum) -> new SessionLookupRow(
-                        rs.getObject("id", UUID.class),
-                        rs.getString("status"),
-                        rs.getLong("amount_paise"),
-                        rs.getString("currency").trim(),
-                        rs.getString("fee_payer"),
-                        rs.getTimestamp("expires_at").toInstant(),
-                        rs.getObject("payment_id", UUID.class),
-                        rs.getString("success_url"),
-                        rs.getString("cancel_url"),
-                        rs.getString("client_reference"),
-                        rs.getString("merchant_display_name"),
-                        rs.getString("payment_status"),
-                        rs.getString("failure_reason")
-                ),
+                (rs, rowNum) -> {
+                    Timestamp disabledTs = rs.getTimestamp("merchant_disabled_at");
+                    return new SessionLookupRow(
+                            rs.getObject("id", UUID.class),
+                            rs.getString("status"),
+                            rs.getLong("amount_paise"),
+                            rs.getString("currency").trim(),
+                            rs.getString("fee_payer"),
+                            rs.getTimestamp("expires_at").toInstant(),
+                            rs.getObject("payment_id", UUID.class),
+                            rs.getString("success_url"),
+                            rs.getString("cancel_url"),
+                            rs.getString("client_reference"),
+                            rs.getString("merchant_display_name"),
+                            disabledTs != null,
+                            rs.getString("payment_status"),
+                            rs.getString("failure_reason")
+                    );
+                },
                 tokenHash
         );
         if (rows.isEmpty()) {
             throw new ApiException(HttpStatus.NOT_FOUND, "NOT_FOUND", "Checkout session not found");
         }
         SessionLookupRow row = rows.getFirst();
+        if (row.merchantDisabled() && row.paymentId() == null) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "NOT_FOUND", "Checkout session not found");
+        }
         FeeCalculator.FeeBreakdown breakdown = FeeCalculator.calculateBreakdown(row.amountPaise(), row.feePayer());
         String effectiveStatus = computeEffectiveStatus(row.status(), row.paymentId(), row.paymentStatus(), row.expiresAt(), now);
 
@@ -158,6 +166,17 @@ public class CheckoutInternalService {
             }
             if (!"open".equals(session.getStatus())) {
                 throw new ApiException(HttpStatus.CONFLICT, "SESSION_NOT_OPEN", "Checkout session is not open");
+            }
+
+            // Reject unpaid checkout sessions belonging to disabled merchants (generic 404).
+            // FOR SHARE serializes against concurrent admin disable operations.
+            List<Timestamp> disabledRows = jdbcTemplate.query(
+                    "SELECT disabled_at FROM merchants WHERE id = ? FOR SHARE",
+                    (rs, rowNum) -> rs.getTimestamp("disabled_at"),
+                    session.getMerchantId()
+            );
+            if (disabledRows.isEmpty() || disabledRows.getFirst() != null) {
+                throw new ApiException(HttpStatus.NOT_FOUND, "NOT_FOUND", "Checkout session not found");
             }
 
             FeeCalculator.FeeBreakdown breakdown =
@@ -353,6 +372,7 @@ public class CheckoutInternalService {
             String cancelUrl,
             String clientReference,
             String merchantDisplayName,
+            boolean merchantDisabled,
             String paymentStatus,
             String failureReason
     ) {

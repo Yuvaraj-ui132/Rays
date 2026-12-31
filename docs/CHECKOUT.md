@@ -30,6 +30,7 @@
 - **Brute force & DoS:** `services/checkout` applies per-IP and per-token rate limits, body size caps, and a cap on concurrent status polls.
 - **Open redirects:** `success_url` and `cancel_url` allow only `http:` or `https:` with no embedded credentials (`userinfo`), max `2048` characters, and are checked by `RealCardDataGuard`. The checkout BFF never auto-redirects with a server `3xx`; it only renders an explicit link when configured.
 - **Double-pay & replay:** `POST /internal/checkout/pay` locks the `checkout_sessions` row with `FOR UPDATE`. Expired or already-completed sessions are rejected. If a session already has a `payment_id`, replays return the existing status without creating a second payment.
+- **Disabled merchants:** Unpaid (`payment_id IS NULL`) checkout sessions of a disabled merchant return a generic `404 NOT_FOUND` on `lookup`, `status`, and `pay` (`SELECT disabled_at FROM merchants WHERE id = ? FOR SHARE` prevents a race with concurrent disable). Sessions that already have a submitted/authorized payment **still allow status checks, replay, and background auto-capture** via `ledger_ops` / `LedgerOpWorker` so an already-authorized bank hold settles cleanly instead of remaining orphaned.
 - **Cross-merchant IDOR:** `GET /v1/checkout/sessions/{id}` filters by the authenticated `merchant_id`; requests from another merchant return `404`.
 - **QR scan risk:** The UPI QR encodes only the sandbox confirmation page URL (`/c/<token>/sandbox`), never a `upi://` deep link or payment credentials.
 - **Secret leakage & XSS:** `services/checkout` never holds merchant API keys or admin tokens, sets a strict CSP (`default-src 'self'; script-src 'self'; style-src 'self'`), disallows inline styles/scripts, and returns generic errors without leaking upstream bodies.
@@ -37,7 +38,7 @@
 ## 4. Known Limits
 
 - Pending simulator callbacks live in memory and are lost if `services/simulator` restarts.
-- Automatic capture runs synchronously right after the `authorization_succeeded` commit; if LedgerGuard is down at that moment, the payment stays `authorized` for manual capture (no background auto-capture retry queue in this version).
+- Auto-capture is durably enqueued into `ledger_ops` (`V9`) when `authorization_succeeded` commits and retried in the background by `LedgerOpWorker` (including for payments that were already authorized before the merchant was disabled). Exhausted unknown outcomes move to `NEEDS_REVIEW` (retryable or closable via `/v1/admin/ledger-ops/{id}/{retry,close}`).
 - `services/checkout` polls status rather than using push/SSE.
 - The sandbox QR page uses the same public session token; anyone who scans it can choose Approve/Decline/Timeout until the session expires or finishes.
 - Single currency (`INR` integer paise) and full refunds only.
