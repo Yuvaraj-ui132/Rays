@@ -5,6 +5,14 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 > **TEST MODE ONLY — FAKE MONEY.** Never use Rays with real card numbers, real bank accounts, or real funds.
 
+## [0.6.2] - 2026-12-31
+
+### Security
+- **Block unpaid hosted checkout sessions of disabled merchants (`#23`):**
+  - `CheckoutInternalService.lookupByToken` (also backing session status) returns generic `404 NOT_FOUND` when the merchant is disabled and `payment_id IS NULL`.
+  - `CheckoutInternalService.startPayment` checks `SELECT disabled_at FROM merchants WHERE id = ? FOR SHARE` after the idempotent `payment_id != null` replay check and returns `404 NOT_FOUND` if disabled (0 payments, outbox, or auth-dispatch rows created; 0 simulator calls).
+  - Documented in `docs/CHECKOUT.md` that already-submitted / already-authorized auto-capture payments continue to settle via `ledger_ops` / `LedgerOpWorker` and remain viewable/replayable on checkout status so no bank hold is left orphaned.
+
 ## [0.6.1] - 2026-12-30
 
 ### Security
