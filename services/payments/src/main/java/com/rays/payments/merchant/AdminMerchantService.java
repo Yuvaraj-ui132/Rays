@@ -143,6 +143,11 @@ public class AdminMerchantService {
             merchant.setDisabledAt(now);
             merchantRepository.save(merchant);
         }
+        jdbcTemplate.update(
+                "UPDATE merchant_sessions SET revoked_at = ? WHERE merchant_id = ? AND revoked_at IS NULL",
+                Timestamp.from(now),
+                merchantId
+        );
         auditLogService.record("admin", "merchant.disabled", "merchant", merchant.getId().toString(), Map.of());
         return new MerchantStatusResponse(merchant.getId(), "disabled", merchant.getDisabledAt());
     }

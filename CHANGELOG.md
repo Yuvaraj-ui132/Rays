@@ -5,6 +5,17 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 > **TEST MODE ONLY — FAKE MONEY.** Never use Rays with real card numbers, real bank accounts, or real funds.
 
+## [Unreleased]
+
+### Added
+- **Merchant signup, login, logout, and session tokens (Flyway `V11`):**
+  - Added `merchant_users` (unique case-insensitive `email_norm`, bcrypt password hashes via `spring-security-crypto`, default cost `12`, `10–72` UTF-8 bytes) and `merchant_sessions` (random `rs_test_...` tokens stored only as `token_prefix` + SHA-256 `token_hash`, with expiry and `revoked_at`).
+  - Added `POST /v1/auth/signup` (disabled by default via `PAYMENTS_AUTH_SIGNUP_ENABLED=false` → `403 SIGNUP_DISABLED`), `POST /v1/auth/login` (identical `401 INVALID_CREDENTIALS` and dummy bcrypt check for unknown email, wrong password, or disabled merchant), `POST /v1/auth/logout` (session-only revocation), and `GET /v1/auth/me` (accepts session token or API key).
+  - Updated `MerchantApiKeyFilter` so `/v1/**` merchant endpoints accept `rs_test_...` session tokens alongside existing `rk_test_...` API keys, scoped strictly to that merchant and rate-limited per prefix.
+  - `POST /v1/admin/merchants/{id}/disable` now revokes all active `merchant_sessions` in the same transaction; re-enabling does not resurrect revoked sessions.
+  - Added dedicated in-memory brute-force rate limiters (`PAYMENTS_AUTH_SIGNUP_IP_PER_MINUTE=5`, `PAYMENTS_AUTH_LOGIN_IP_PER_MINUTE=10`, `PAYMENTS_AUTH_LOGIN_EMAIL_PER_MINUTE=5`). No email verification or password reset yet; passwords and session tokens are never logged.
+  - Existing API key and admin flows are unchanged.
+
 ## [0.6.2] - 2026-12-31
 
 ### Security

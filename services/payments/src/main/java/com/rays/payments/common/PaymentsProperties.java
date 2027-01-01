@@ -19,6 +19,7 @@ public class PaymentsProperties {
     private LedgerOpsProps ledgerOps = new LedgerOpsProps();
     private RateLimit rateLimit = new RateLimit();
     private Idempotency idempotency = new Idempotency();
+    private Auth auth = new Auth();
 
     public long getMaxAmountPaise() {
         return maxAmountPaise;
@@ -130,6 +131,14 @@ public class PaymentsProperties {
 
     public void setIdempotency(Idempotency idempotency) {
         this.idempotency = idempotency;
+    }
+
+    public Auth getAuth() {
+        return auth;
+    }
+
+    public void setAuth(Auth auth) {
+        this.auth = auth;
     }
 
     public static class Ledger {
@@ -630,6 +639,63 @@ public class PaymentsProperties {
 
         public void setCleanupIntervalMs(long cleanupIntervalMs) {
             this.cleanupIntervalMs = cleanupIntervalMs;
+        }
+    }
+
+    public static class Auth {
+        private boolean signupEnabled = false;
+        private long sessionTtlHours = 24;
+        private int bcryptStrength = 12;
+        private int loginIpPerMinute = 10;
+        private int loginEmailPerMinute = 5;
+        private int signupIpPerMinute = 5;
+
+        public boolean isSignupEnabled() {
+            return signupEnabled;
+        }
+
+        public void setSignupEnabled(boolean signupEnabled) {
+            this.signupEnabled = signupEnabled;
+        }
+
+        public long getSessionTtlHours() {
+            return sessionTtlHours;
+        }
+
+        public void setSessionTtlHours(long sessionTtlHours) {
+            this.sessionTtlHours = sessionTtlHours;
+        }
+
+        public int getBcryptStrength() {
+            return bcryptStrength;
+        }
+
+        public void setBcryptStrength(int bcryptStrength) {
+            this.bcryptStrength = bcryptStrength;
+        }
+
+        public int getLoginIpPerMinute() {
+            return loginIpPerMinute;
+        }
+
+        public void setLoginIpPerMinute(int loginIpPerMinute) {
+            this.loginIpPerMinute = loginIpPerMinute;
+        }
+
+        public int getLoginEmailPerMinute() {
+            return loginEmailPerMinute;
+        }
+
+        public void setLoginEmailPerMinute(int loginEmailPerMinute) {
+            this.loginEmailPerMinute = loginEmailPerMinute;
+        }
+
+        public int getSignupIpPerMinute() {
+            return signupIpPerMinute;
+        }
+
+        public void setSignupIpPerMinute(int signupIpPerMinute) {
+            this.signupIpPerMinute = signupIpPerMinute;
         }
     }
 }

@@ -2,9 +2,53 @@
 
 > **TEST MODE ONLY — FAKE MONEY.** Never send real card numbers, real bank details, or production credentials.
 
-All `/v1/**` endpoints require `Authorization: Bearer rk_test_xxx` (obtained once from `POST /internal/merchants`) and return JSON. Every response includes `X-Request-Id`. Errors always follow `{ "code": "...", "message": "...", "requestId": "..." }` with no stack traces.
+All `/v1/**` merchant endpoints require `Authorization: Bearer <token>`, accepting either a merchant API key (`rk_test_...`, obtained from `POST /internal/merchants` or `POST /v1/admin/merchants`) or a merchant session token (`rs_test_...`, obtained from `POST /v1/auth/signup` or `POST /v1/auth/login`), and return JSON. Every response includes `X-Request-Id`. Errors always follow `{ "code": "...", "message": "...", "requestId": "..." }` with no stack traces.
 
-Rate limits are **single-instance and in-memory** (default `300/min` per IP before authentication, `1200/min` per IP for signed callbacks `/internal/processor-events` and `/internal/checkout/*` via `PAYMENTS_RATE_LIMIT_CALLBACK_PER_MINUTE`, and `60/min` per API key after authentication; `429` includes `Retry-After`).
+Rate limits are **single-instance and in-memory** (default `300/min` per IP before authentication, `1200/min` per IP for signed callbacks `/internal/processor-events` and `/internal/checkout/*` via `PAYMENTS_RATE_LIMIT_CALLBACK_PER_MINUTE`, and `60/min` per API key prefix or session token prefix after authentication; `429` includes `Retry-After`). Public auth endpoints enforce additional brute-force limits (default `5/min` per IP on signup, `10/min` per IP and `5/min` per normalized email on login).
+
+---
+
+## Merchant Auth (`/v1/auth`)
+
+> No email verification or password reset in Step 1 (test mode / localhost). Passwords are hashed with **bcrypt** (`PAYMENTS_AUTH_BCRYPT_STRENGTH`, default `12`) and session tokens (`rs_test_<base64url>`) are stored only as SHA-256 hashes with expiry (`PAYMENTS_AUTH_SESSION_TTL_HOURS`, default `24`). Plaintext passwords and session tokens are never logged.
+
+### Signup — `POST /v1/auth/signup`
+
+Creates a merchant account, owner user (`merchant_users`, unique case-insensitive `email_norm`), and initial session token (`merchant_sessions`). **Disabled by default** (`PAYMENTS_AUTH_SIGNUP_ENABLED=false`) — returns `403 SIGNUP_DISABLED` when off.
+
+- **Body (strict allowlist; unknown fields rejected with `400`):**
+  - `businessName` (required string, trimmed, `1–255` chars)
+  - `email` (required valid email, trimmed, `3–255` chars; unique case-insensitively)
+  - `password` (required string, `10–72` UTF-8 bytes)
+- **Responses:**
+  - `201 Created`: `{ "merchantId", "businessName", "email", "sessionToken": "rs_test_...", "expiresAt", "createdAt" }`
+  - `403 SIGNUP_DISABLED`: public signup is turned off
+  - `409 EMAIL_ALREADY_EXISTS`: duplicate email (case-insensitive)
+  - `429 RATE_LIMIT_EXCEEDED`: exceeded `PAYMENTS_AUTH_SIGNUP_IP_PER_MINUTE` (default `5/min`)
+
+### Login — `POST /v1/auth/login`
+
+Authenticates an existing merchant user and returns a fresh session token (`rs_test_...`). Works even when public signup is disabled. Missing emails, wrong passwords, and disabled merchants all execute a bcrypt check (dummy hash when needed) and return the **exact same** `401 INVALID_CREDENTIALS` response.
+
+- **Body:** `{ "email": "...", "password": "..." }`
+- **Responses:**
+  - `200 OK`: `{ "merchantId", "businessName", "email", "sessionToken": "rs_test_...", "expiresAt" }`
+  - `401 INVALID_CREDENTIALS`: `"Invalid email or password"`
+  - `429 RATE_LIMIT_EXCEEDED`: exceeded `PAYMENTS_AUTH_LOGIN_IP_PER_MINUTE` (default `10/min`) or `PAYMENTS_AUTH_LOGIN_EMAIL_PER_MINUTE` (default `5/min`)
+
+### Logout — `POST /v1/auth/logout`
+
+Revokes the caller's active session token (`revoked_at = NOW()`). Requires `Authorization: Bearer rs_test_...` (API keys return `401 UNAUTHORIZED`).
+
+- **Response (`200 OK`):** `{ "revoked": true }`
+
+### Current Merchant — `GET /v1/auth/me`
+
+Returns the authenticated merchant profile. Accepts either a session token (`rs_test_...`) or an API key (`rk_test_...`).
+
+- **Response (`200 OK`):** `{ "merchantId", "name", "displayName", "email", "authType": "session" | "api_key", "status": "active", "createdAt", "expiresAt" }` (`email` is `null` if no user account exists; `expiresAt` is `null` for API keys).
+
+Disabling a merchant (`POST /v1/admin/merchants/{id}/disable`) immediately revokes all active `merchant_sessions` for that merchant; re-enabling does not resurrect revoked sessions.
 
 ---
 
