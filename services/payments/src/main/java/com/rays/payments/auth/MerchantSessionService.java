@@ -14,9 +14,11 @@ import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -32,7 +34,9 @@ import java.util.UUID;
 
 /**
  * Merchant account signup, login (bcrypt + dummy hash on missing account), and revocable hashed
- * session tokens ({@code rs_test_...}). Never logs passwords, emails, or session tokens.
+ * session tokens ({@code rs_test_...}). All bcrypt hashing and verification run strictly outside
+ * database transactions; write steps execute atomically in short {@link TransactionTemplate} blocks.
+ * Never logs passwords, emails, or session tokens.
  */
 @Service
 public class MerchantSessionService {
@@ -48,7 +52,8 @@ public class MerchantSessionService {
     private final SessionTokenGenerator tokenGenerator;
     private final AdminAuditLogService auditLogService;
     private final JdbcTemplate jdbcTemplate;
-    private final BCryptPasswordEncoder passwordEncoder;
+    private final TransactionTemplate transactionTemplate;
+    private final PasswordEncoder passwordEncoder;
     private final String dummyHash;
     private final Duration sessionTtl;
     private final boolean signupEnabled;
@@ -61,11 +66,9 @@ public class MerchantSessionService {
             SessionTokenGenerator tokenGenerator,
             AdminAuditLogService auditLogService,
             JdbcTemplate jdbcTemplate,
+            PlatformTransactionManager transactionManager,
+            PasswordEncoder passwordEncoder,
             PaymentsProperties properties) {
-        int strength = properties.getAuth().getBcryptStrength();
-        if (strength < 10 || strength > 15) {
-            throw new IllegalArgumentException("payments.auth.bcrypt-strength must be between 10 and 15");
-        }
         long ttlHours = properties.getAuth().getSessionTtlHours();
         if (ttlHours < 1) {
             throw new IllegalArgumentException("payments.auth.session-ttl-hours must be >= 1");
@@ -76,7 +79,8 @@ public class MerchantSessionService {
         this.tokenGenerator = tokenGenerator;
         this.auditLogService = auditLogService;
         this.jdbcTemplate = jdbcTemplate;
-        this.passwordEncoder = new BCryptPasswordEncoder(strength);
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
+        this.passwordEncoder = passwordEncoder;
         this.dummyHash = this.passwordEncoder.encode(UUID.randomUUID().toString());
         this.sessionTtl = Duration.ofHours(ttlHours);
         this.signupEnabled = properties.getAuth().isSignupEnabled();
@@ -90,7 +94,10 @@ public class MerchantSessionService {
         return email.trim().toLowerCase(Locale.ROOT);
     }
 
-    @Transactional
+    /**
+     * Deliberately NOT {@code @Transactional}: bcrypt encoding runs outside any DB connection/transaction.
+     * Persistence of merchant, user, session, and audit row commits atomically in a short transaction.
+     */
     public AuthSessionResponse signup(String businessName, String email, String password) {
         if (!signupEnabled) {
             throw new ApiException(HttpStatus.FORBIDDEN, "SIGNUP_DISABLED", "Public merchant signup is disabled");
@@ -108,64 +115,73 @@ public class MerchantSessionService {
             );
         }
 
+        // Fast non-locking pre-check so obvious duplicates avoid unnecessary bcrypt CPU work.
         if (userRepository.existsByEmailNorm(emailNorm)) {
             throw new ApiException(HttpStatus.CONFLICT, "EMAIL_ALREADY_EXISTS", "An account with this email already exists");
         }
 
-        Instant now = Instant.now(clock);
-        MerchantEntity merchant = new MerchantEntity(trimmedName, now);
-        merchant.setDisplayName(trimmedName);
-        merchant = merchantRepository.save(merchant);
-
+        // Hash strictly outside any database transaction.
         String passwordHash = passwordEncoder.encode(password);
-        MerchantUserEntity user;
+        SessionTokenGenerator.GeneratedSessionToken generated = tokenGenerator.generate();
+
         try {
-            user = userRepository.saveAndFlush(new MerchantUserEntity(
-                    merchant.getId(),
-                    trimmedEmail,
-                    emailNorm,
-                    passwordHash,
-                    now
-            ));
+            return transactionTemplate.execute(status -> {
+                Instant now = Instant.now(clock);
+                MerchantEntity merchant = new MerchantEntity(trimmedName, now);
+                merchant.setDisplayName(trimmedName);
+                merchant = merchantRepository.save(merchant);
+
+                MerchantUserEntity user = userRepository.saveAndFlush(new MerchantUserEntity(
+                        merchant.getId(),
+                        trimmedEmail,
+                        emailNorm,
+                        passwordHash,
+                        now
+                ));
+
+                Instant expiresAt = now.plus(sessionTtl);
+                sessionRepository.save(new MerchantSessionEntity(
+                        merchant.getId(),
+                        user.getId(),
+                        generated.tokenPrefix(),
+                        generated.tokenHash(),
+                        now,
+                        expiresAt
+                ));
+
+                // Do not include email, password, or session token in audit details or logs.
+                auditLogService.record(
+                        "merchant:" + merchant.getId(),
+                        "merchant.signed_up",
+                        "merchant",
+                        merchant.getId().toString(),
+                        Map.of("name", merchant.getName(), "source", "signup")
+                );
+
+                log.info("Merchant signed up merchantId={} userId={}", merchant.getId(), user.getId());
+
+                return new AuthSessionResponse(
+                        merchant.getId(),
+                        merchant.getName(),
+                        user.getEmail(),
+                        generated.plaintextToken(),
+                        expiresAt,
+                        merchant.getCreatedAt()
+                );
+            });
         } catch (DataIntegrityViolationException ex) {
             throw new ApiException(HttpStatus.CONFLICT, "EMAIL_ALREADY_EXISTS", "An account with this email already exists");
         }
-
-        SessionTokenGenerator.GeneratedSessionToken generated = tokenGenerator.generate();
-        Instant expiresAt = now.plus(sessionTtl);
-        sessionRepository.save(new MerchantSessionEntity(
-                merchant.getId(),
-                user.getId(),
-                generated.tokenPrefix(),
-                generated.tokenHash(),
-                now,
-                expiresAt
-        ));
-
-        // Do not include email, password, or session token in audit details or logs.
-        auditLogService.record(
-                "merchant:" + merchant.getId(),
-                "merchant.signed_up",
-                "merchant",
-                merchant.getId().toString(),
-                Map.of("name", merchant.getName(), "source", "signup")
-        );
-
-        log.info("Merchant signed up merchantId={} userId={}", merchant.getId(), user.getId());
-
-        return new AuthSessionResponse(
-                merchant.getId(),
-                merchant.getName(),
-                user.getEmail(),
-                generated.plaintextToken(),
-                expiresAt,
-                merchant.getCreatedAt()
-        );
     }
 
-    @Transactional
+    /**
+     * Deliberately NOT {@code @Transactional}: bcrypt verification runs outside any DB connection/transaction.
+     * Re-checks merchant active state inside the short session-creation transaction.
+     */
     public AuthSessionResponse login(String email, String password) {
         String emailNorm = normalizeEmail(email);
+
+        // Short standalone read; connection returns to the pool immediately before bcrypt runs.
         Optional<MerchantUserEntity> userOpt = userRepository.findByEmailNorm(emailNorm);
         if (userOpt.isEmpty()) {
             // Equalize timing against missing emails so responses cannot distinguish unknown email vs wrong password.
@@ -175,36 +191,43 @@ public class MerchantSessionService {
 
         MerchantUserEntity user = userOpt.get();
         boolean passwordMatches = passwordEncoder.matches(password, user.getPasswordHash());
-        Optional<MerchantEntity> merchantOpt = merchantRepository.findById(user.getMerchantId());
-        if (!passwordMatches || merchantOpt.isEmpty() || merchantOpt.get().getDisabledAt() != null) {
+        if (!passwordMatches) {
             throw new ApiException(HttpStatus.UNAUTHORIZED, "INVALID_CREDENTIALS", INVALID_CREDENTIALS_MESSAGE);
         }
 
-        MerchantEntity merchant = merchantOpt.get();
-        Instant now = Instant.now(clock);
-        Instant expiresAt = now.plus(sessionTtl);
         SessionTokenGenerator.GeneratedSessionToken generated = tokenGenerator.generate();
-        sessionRepository.save(new MerchantSessionEntity(
-                merchant.getId(),
-                user.getId(),
-                generated.tokenPrefix(),
-                generated.tokenHash(),
-                now,
-                expiresAt
-        ));
 
-        log.info("Merchant logged in merchantId={} userId={}", merchant.getId(), user.getId());
+        return transactionTemplate.execute(status -> {
+            Optional<MerchantEntity> merchantOpt = merchantRepository.findById(user.getMerchantId());
+            if (merchantOpt.isEmpty() || merchantOpt.get().getDisabledAt() != null) {
+                throw new ApiException(HttpStatus.UNAUTHORIZED, "INVALID_CREDENTIALS", INVALID_CREDENTIALS_MESSAGE);
+            }
 
-        return new AuthSessionResponse(
-                merchant.getId(),
-                merchant.getDisplayName() != null && !merchant.getDisplayName().isBlank()
-                        ? merchant.getDisplayName()
-                        : merchant.getName(),
-                user.getEmail(),
-                generated.plaintextToken(),
-                expiresAt,
-                null
-        );
+            MerchantEntity merchant = merchantOpt.get();
+            Instant now = Instant.now(clock);
+            Instant expiresAt = now.plus(sessionTtl);
+            sessionRepository.save(new MerchantSessionEntity(
+                    merchant.getId(),
+                    user.getId(),
+                    generated.tokenPrefix(),
+                    generated.tokenHash(),
+                    now,
+                    expiresAt
+            ));
+
+            log.info("Merchant logged in merchantId={} userId={}", merchant.getId(), user.getId());
+
+            return new AuthSessionResponse(
+                    merchant.getId(),
+                    merchant.getDisplayName() != null && !merchant.getDisplayName().isBlank()
+                            ? merchant.getDisplayName()
+                            : merchant.getName(),
+                    user.getEmail(),
+                    generated.plaintextToken(),
+                    expiresAt,
+                    null
+            );
+        });
     }
 
     @Transactional(readOnly = true)
