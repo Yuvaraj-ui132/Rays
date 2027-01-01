@@ -109,3 +109,10 @@ payments:
     cleanup-enabled: ${PAYMENTS_IDEMPOTENCY_CLEANUP_ENABLED:true}
     cleanup-batch-size: ${PAYMENTS_IDEMPOTENCY_CLEANUP_BATCH_SIZE:500}
     cleanup-interval-ms: ${PAYMENTS_IDEMPOTENCY_CLEANUP_INTERVAL_MS:300000}
+  auth:
+    signup-enabled: ${PAYMENTS_AUTH_SIGNUP_ENABLED:false}
+    session-ttl-hours: ${PAYMENTS_AUTH_SESSION_TTL_HOURS:24}
+    bcrypt-strength: ${PAYMENTS_AUTH_BCRYPT_STRENGTH:12}
+    login-ip-per-minute: ${PAYMENTS_AUTH_LOGIN_IP_PER_MINUTE:10}
+    login-email-per-minute: ${PAYMENTS_AUTH_LOGIN_EMAIL_PER_MINUTE:5}
+    signup-ip-per-minute: ${PAYMENTS_AUTH_SIGNUP_IP_PER_MINUTE:5}
