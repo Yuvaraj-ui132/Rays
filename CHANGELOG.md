@@ -5,7 +5,7 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 > **TEST MODE ONLY — FAKE MONEY.** Never use Rays with real card numbers, real bank accounts, or real funds.
 
-## [Unreleased]
+## [0.8.0] - 2027-01-02
 
 ### Added
 - **Payment links backed by existing hosted checkout sessions (`V12`):**
