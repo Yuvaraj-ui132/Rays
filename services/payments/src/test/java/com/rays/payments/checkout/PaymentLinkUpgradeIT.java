@@ -148,12 +148,12 @@ class PaymentLinkUpgradeIT {
         assertThat(existingLinkId).isNull();
 
         mockMvc.perform(get("/v1/payments/" + EXISTING_PAYMENT_ID)
-                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + GENERATED_KEY.plaintext()))
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + GENERATED_KEY.plaintextKey()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("captured"));
 
         mockMvc.perform(post("/v1/payment-links")
-                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + GENERATED_KEY.plaintext())
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + GENERATED_KEY.plaintextKey())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"amount\":9900,\"description\":\"Post-upgrade link\"}"))
                 .andExpect(status().isCreated())

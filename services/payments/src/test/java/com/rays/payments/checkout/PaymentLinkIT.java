@@ -177,7 +177,7 @@ class PaymentLinkIT {
     private MvcResult signedInternalPost(String path, String jsonBody) throws Exception {
         String ts = String.valueOf(Instant.now().getEpochSecond());
         String reqId = UUID.randomUUID().toString();
-        String sig = validator.computeExpectedSignatureHex(ts, reqId, jsonBody.getBytes(StandardCharsets.UTF_8));
+        String sig = validator.sign(ts, reqId, jsonBody.getBytes(StandardCharsets.UTF_8));
         return mockMvc.perform(post(path)
                         .header(CheckoutInternalController.TIMESTAMP_HEADER, ts)
                         .header(CheckoutInternalController.REQUEST_ID_HEADER, reqId)
