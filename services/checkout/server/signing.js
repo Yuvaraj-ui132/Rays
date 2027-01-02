@@ -1,11 +1,16 @@
 import { createHmac } from "node:crypto";
 
 export const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
+export const PUBLIC_ID_RE = /^pl_[A-Za-z0-9_-]{43}$/;
 export const ALLOWED_METHODS = new Set(["card", "upi", "netbanking"]);
 export const ALLOWED_OUTCOMES = new Set(["approve", "decline", "timeout"]);
 
 export function isValidToken(token) {
   return typeof token === "string" && TOKEN_RE.test(token);
+}
+
+export function isValidPublicId(publicId) {
+  return typeof publicId === "string" && PUBLIC_ID_RE.test(publicId);
 }
 
 export function signInternalRequest(secret, timestampSeconds, requestId, rawBody) {

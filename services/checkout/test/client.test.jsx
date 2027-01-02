@@ -93,4 +93,56 @@ describe("Checkout React client", () => {
     expect(screen.getByRole("button", { name: "Decline" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Timeout" })).toBeTruthy();
   });
+
+  it("renders payment link landing page for active and blocked states with zero inline styles", async () => {
+    const PUBLIC_ID = `pl_${"z".repeat(43)}`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            status: "active",
+            amount: 10000,
+            fee: 200,
+            total: 10200,
+            feePayer: "customer",
+            currency: "INR",
+            description: "Workshop Ticket",
+            merchantDisplayName: "Acme Academy",
+            expiresAt: "2027-02-01T00:00:00Z"
+          }),
+          { status: 200 }
+        )
+      )
+    );
+
+    const { container } = render(<App initialPath={`/p/${PUBLIC_ID}`} />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Workshop Ticket" })).toBeTruthy());
+    expect(screen.getByText("Acme Academy")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Continue to payment \(Rs 102.00\)/i })).toBeTruthy();
+    expect(container.querySelectorAll("[style]").length).toBe(0);
+
+    cleanup();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            status: "paid",
+            amount: 10000,
+            fee: 0,
+            total: 10000,
+            feePayer: "merchant",
+            currency: "INR",
+            description: "Workshop Ticket",
+            merchantDisplayName: "Acme Academy"
+          }),
+          { status: 200 }
+        )
+      )
+    );
+    render(<App initialPath={`/p/${PUBLIC_ID}`} />);
+    await waitFor(() => expect(screen.getByText("This payment link has already been paid.")).toBeTruthy());
+    expect(screen.queryByRole("button", { name: /Continue to payment/i })).toBeNull();
+  });
 });

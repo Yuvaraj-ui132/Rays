@@ -233,4 +233,93 @@ describe("checkout server config and BFF", () => {
       code: "DUPLICATE_MERCHANT_REFERENCE"
     });
   });
+
+  it("serves and rate-limits payment link endpoints and rejects malformed public IDs", async () => {
+    const VALID_PUBLIC_ID = `pl_${"b".repeat(43)}`;
+    const paymentsClient = {
+      lookup: vi.fn(),
+      pay: vi.fn(),
+      status: vi.fn(),
+      lookupLink: vi.fn().mockResolvedValue({
+        status: 200,
+        data: {
+          status: "active",
+          amount: 10000,
+          fee: 200,
+          total: 10200,
+          feePayer: "customer",
+          currency: "INR",
+          description: "Invoice #42",
+          merchantDisplayName: "Link Shop",
+          expiresAt: "2027-02-01T00:00:00Z"
+        }
+      }),
+      startLink: vi.fn().mockResolvedValue({
+        status: 201,
+        data: { token: VALID_TOKEN, url: `http://127.0.0.1:3002/c/${VALID_TOKEN}` }
+      })
+    };
+
+    const app = createApp({
+      config: {
+        internalSecret: SECRET,
+        publicBaseUrl: "http://127.0.0.1:3002",
+        ipRateLimitPerMinute: 100,
+        linkRateLimitPerMinute: 2,
+        linkStartRateLimitPerMinute: 1
+      },
+      paymentsClient,
+      qrGenerator: async () => "<svg></svg>"
+    });
+
+    await withServer(app, async (baseUrl) => {
+      expect((await fetch(`${baseUrl}/p/not-a-valid-id`)).status).toBe(404);
+      expect((await fetch(`${baseUrl}/api/link?publicId=bad`)).status).toBe(404);
+      expect((await fetch(`${baseUrl}/p/${VALID_PUBLIC_ID}`)).status).toBe(200);
+
+      const getRes = await fetch(`${baseUrl}/api/link?publicId=${VALID_PUBLIC_ID}`);
+      expect(getRes.status).toBe(200);
+      expect(await getRes.json()).toMatchObject({
+        status: "active",
+        description: "Invoice #42",
+        total: 10200
+      });
+
+      const startRes = await fetch(`${baseUrl}/api/link/start`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ publicId: VALID_PUBLIC_ID })
+      });
+      expect(startRes.status).toBe(201);
+      expect(await startRes.json()).toEqual({ redirectPath: `/c/${VALID_TOKEN}` });
+
+      // linkStartRateLimitPerMinute = 1 -> second start gets 429
+      const limitedStart = await fetch(`${baseUrl}/api/link/start`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ publicId: VALID_PUBLIC_ID })
+      });
+      expect(limitedStart.status).toBe(429);
+
+      // linkRateLimitPerMinute = 2 -> 3rd lookup gets 429
+      expect((await fetch(`${baseUrl}/api/link?publicId=${VALID_PUBLIC_ID}`)).status).toBe(200);
+      expect((await fetch(`${baseUrl}/api/link?publicId=${VALID_PUBLIC_ID}`)).status).toBe(429);
+    });
+  });
+
+  it("paymentsClient maps payment link 409 error codes cleanly", async () => {
+    for (const code of [
+      "PAYMENT_LINK_ALREADY_PAID",
+      "PAYMENT_LINK_ATTEMPT_IN_PROGRESS",
+      "PAYMENT_LINK_DEACTIVATED",
+      "PAYMENT_LINK_EXPIRED"
+    ]) {
+      const client = createPaymentsClient({
+        baseUrl: "http://payments.test",
+        internalSecret: SECRET,
+        fetchImpl: async () => new Response(JSON.stringify({ code, message: "msg" }), { status: 409 })
+      });
+      await expect(client.startLink(`pl_${"c".repeat(43)}`)).rejects.toMatchObject({ status: 409, code });
+    }
+  });
 });

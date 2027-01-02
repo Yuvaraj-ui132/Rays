@@ -36,9 +36,11 @@ public class CheckoutInternalController {
 
     private static final Set<String> LOOKUP_FIELDS = Set.of("token");
     private static final Set<String> PAY_FIELDS = Set.of("token", "method", "outcome");
+    private static final Set<String> LINK_FIELDS = Set.of("publicId");
 
     private final CheckoutInternalSecretValidator secretValidator;
     private final CheckoutInternalService internalService;
+    private final PaymentLinkService paymentLinkService;
     private final ObjectMapper objectMapper;
     private final int maxBodyBytes;
     private final JsonMapper strictMapper;
@@ -46,10 +48,12 @@ public class CheckoutInternalController {
     public CheckoutInternalController(
             CheckoutInternalSecretValidator secretValidator,
             CheckoutInternalService internalService,
+            PaymentLinkService paymentLinkService,
             ObjectMapper objectMapper,
             PaymentsProperties properties) {
         this.secretValidator = secretValidator;
         this.internalService = internalService;
+        this.paymentLinkService = paymentLinkService;
         this.objectMapper = objectMapper;
         this.maxBodyBytes = properties.getMaxBodyBytes();
         this.strictMapper = JsonMapper.builder()
@@ -90,6 +94,28 @@ public class CheckoutInternalController {
         String token = requireValidToken(root);
         Map<String, Object> result = internalService.getStatus(token);
         return ResponseEntity.ok()
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(objectMapper.writeValueAsString(result));
+    }
+
+    @PostMapping(value = "/links/lookup", produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<String> lookupLink(HttpServletRequest request) throws IOException {
+        JsonNode root = verifyAndParse(request);
+        assertAllowedFields(root, LINK_FIELDS);
+        String publicId = requireValidPublicId(root);
+        Map<String, Object> result = paymentLinkService.lookupPublic(publicId);
+        return ResponseEntity.ok()
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(objectMapper.writeValueAsString(result));
+    }
+
+    @PostMapping(value = "/links/start", produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<String> startLink(HttpServletRequest request) throws IOException {
+        JsonNode root = verifyAndParse(request);
+        assertAllowedFields(root, LINK_FIELDS);
+        String publicId = requireValidPublicId(root);
+        Map<String, Object> result = paymentLinkService.startCheckoutSessionForLink(publicId);
+        return ResponseEntity.status(HttpStatus.CREATED)
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(objectMapper.writeValueAsString(result));
     }
@@ -157,6 +183,14 @@ public class CheckoutInternalController {
             throw new ApiException(HttpStatus.NOT_FOUND, "NOT_FOUND", "Checkout session not found");
         }
         return token;
+    }
+
+    private static String requireValidPublicId(JsonNode root) {
+        String publicId = requireStringField(root, "publicId");
+        if (!PaymentLinkPublicIdGenerator.isValidFormat(publicId)) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "NOT_FOUND", "Payment link not found");
+        }
+        return publicId;
     }
 
     private static String requireStringField(JsonNode root, String fieldName) {

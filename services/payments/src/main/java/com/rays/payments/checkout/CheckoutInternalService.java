@@ -36,6 +36,7 @@ public class CheckoutInternalService {
     private final JdbcTemplate jdbcTemplate;
     private final TransactionTemplate transactionTemplate;
     private final CheckoutSessionRepository sessionRepository;
+    private final PaymentLinkRepository paymentLinkRepository;
     private final SimulatorClient simulatorClient;
     private final AuthDispatchWorker authDispatchWorker;
     private final ObjectMapper objectMapper;
@@ -45,12 +46,14 @@ public class CheckoutInternalService {
             JdbcTemplate jdbcTemplate,
             TransactionTemplate transactionTemplate,
             CheckoutSessionRepository sessionRepository,
+            PaymentLinkRepository paymentLinkRepository,
             SimulatorClient simulatorClient,
             AuthDispatchWorker authDispatchWorker,
             ObjectMapper objectMapper) {
         this.jdbcTemplate = jdbcTemplate;
         this.transactionTemplate = transactionTemplate;
         this.sessionRepository = sessionRepository;
+        this.paymentLinkRepository = paymentLinkRepository;
         this.simulatorClient = simulatorClient;
         this.authDispatchWorker = authDispatchWorker;
         this.objectMapper = objectMapper;
@@ -144,6 +147,20 @@ public class CheckoutInternalService {
         Instant leaseUntil = now.plusMillis(authDispatchWorker.getLeaseMs());
 
         StartIntent intent = transactionTemplate.execute(status -> {
+            // If this session belongs to a payment link (immutable column), lock the parent link
+            // BEFORE locking checkout_sessions to match PaymentLinkService's deadlock-free lock order:
+            // payment_links (FOR UPDATE) -> checkout_sessions (FOR UPDATE) -> merchants (FOR SHARE).
+            List<UUID> linkIdRows = jdbcTemplate.query(
+                    "SELECT payment_link_id FROM checkout_sessions WHERE token_hash = ?",
+                    (rs, rowNum) -> rs.getObject("payment_link_id", UUID.class),
+                    tokenHash
+            );
+            UUID parentLinkId = linkIdRows.isEmpty() ? null : linkIdRows.getFirst();
+            PaymentLinkEntity parentLink = null;
+            if (parentLinkId != null) {
+                parentLink = paymentLinkRepository.findByIdForUpdate(parentLinkId).orElse(null);
+            }
+
             CheckoutSessionEntity session = sessionRepository.findByTokenHashForUpdate(tokenHash)
                     .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "NOT_FOUND", "Checkout session not found"));
 
@@ -156,6 +173,42 @@ public class CheckoutInternalService {
                 replay.put("paymentStatus", pStatus);
                 replay.put("replayed", true);
                 return new StartIntent(null, 0L, null, replay);
+            }
+
+            // Re-validate parent payment link before creating a new payment on an unpaid session.
+            if (parentLink != null) {
+                if ("paid".equals(parentLink.getStatus()) || parentLink.getPaidPaymentId() != null) {
+                    throw new ApiException(HttpStatus.CONFLICT, "PAYMENT_LINK_ALREADY_PAID",
+                            "This payment link has already been paid");
+                }
+                List<UUID> otherPaid = jdbcTemplate.query(
+                        """
+                        SELECT p.id
+                        FROM checkout_sessions cs
+                        JOIN payments p ON p.id = cs.payment_id
+                        WHERE cs.payment_link_id = ?
+                          AND p.status IN ('authorized', 'captured', 'refunded')
+                        LIMIT 1
+                        """,
+                        (rs, rowNum) -> rs.getObject("id", UUID.class),
+                        parentLink.getId()
+                );
+                if (!otherPaid.isEmpty()) {
+                    throw new ApiException(HttpStatus.CONFLICT, "PAYMENT_LINK_ALREADY_PAID",
+                            "This payment link has already been paid");
+                }
+                if ("deactivated".equals(parentLink.getStatus()) || parentLink.getDeactivatedAt() != null) {
+                    throw new ApiException(HttpStatus.CONFLICT, "PAYMENT_LINK_DEACTIVATED",
+                            "This payment link has been deactivated");
+                }
+                if (!parentLink.getExpiresAt().isAfter(now)) {
+                    throw new ApiException(HttpStatus.CONFLICT, "PAYMENT_LINK_EXPIRED",
+                            "This payment link has expired");
+                }
+                if (!session.getId().equals(parentLink.getActiveCheckoutSessionId())) {
+                    throw new ApiException(HttpStatus.CONFLICT, "PAYMENT_LINK_ATTEMPT_IN_PROGRESS",
+                            "This checkout attempt is no longer active");
+                }
             }
 
             if ("open".equals(session.getStatus()) && !session.getExpiresAt().isAfter(now)) {

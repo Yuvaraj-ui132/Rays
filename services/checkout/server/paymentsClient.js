@@ -53,7 +53,7 @@ export function createPaymentsClient({
     }
 
     if (res.status === 404) {
-      throw new UpstreamError(404, "NOT_FOUND", "Checkout session not found");
+      throw new UpstreamError(404, "NOT_FOUND", "Not found");
     }
     if (res.status === 409) {
       const code = typeof json?.code === "string" ? json.code : "CONFLICT";
@@ -62,6 +62,22 @@ export function createPaymentsClient({
       }
       if (code === "DUPLICATE_MERCHANT_REFERENCE") {
         throw new UpstreamError(409, "DUPLICATE_MERCHANT_REFERENCE", "Duplicate client reference for this merchant");
+      }
+      if (code === "PAYMENT_LINK_ALREADY_PAID") {
+        throw new UpstreamError(409, "PAYMENT_LINK_ALREADY_PAID", "This payment link has already been paid");
+      }
+      if (code === "PAYMENT_LINK_ATTEMPT_IN_PROGRESS") {
+        throw new UpstreamError(
+          409,
+          "PAYMENT_LINK_ATTEMPT_IN_PROGRESS",
+          "A payment attempt is already in progress for this link"
+        );
+      }
+      if (code === "PAYMENT_LINK_DEACTIVATED") {
+        throw new UpstreamError(409, "PAYMENT_LINK_DEACTIVATED", "This payment link has been deactivated");
+      }
+      if (code === "PAYMENT_LINK_EXPIRED") {
+        throw new UpstreamError(409, "PAYMENT_LINK_EXPIRED", "This payment link has expired");
       }
       throw new UpstreamError(409, "SESSION_NOT_OPEN", "Checkout session is no longer open");
     }
@@ -77,6 +93,8 @@ export function createPaymentsClient({
   return {
     lookup: (token) => signedPost("/internal/checkout/lookup", { token }),
     pay: ({ token, method, outcome }) => signedPost("/internal/checkout/pay", { token, method, outcome }),
-    status: (token) => signedPost("/internal/checkout/status", { token })
+    status: (token) => signedPost("/internal/checkout/status", { token }),
+    lookupLink: (publicId) => signedPost("/internal/checkout/links/lookup", { publicId }),
+    startLink: (publicId) => signedPost("/internal/checkout/links/start", { publicId })
   };
 }

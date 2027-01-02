@@ -7,6 +7,7 @@ import QRCode from "qrcode";
 import {
   ALLOWED_METHODS,
   ALLOWED_OUTCOMES,
+  isValidPublicId,
   isValidToken,
   sanitizeRedirectUrl
 } from "./signing.js";
@@ -30,6 +31,20 @@ function mapSessionDto(data, { qrDataUrl, sandboxUrl } = {}) {
     cancelUrl: sanitizeRedirectUrl(data?.cancelUrl),
     ...(qrDataUrl ? { qrDataUrl } : {}),
     ...(sandboxUrl ? { sandboxUrl } : {})
+  };
+}
+
+function mapLinkDto(data) {
+  return {
+    status: typeof data?.status === "string" ? data.status : "active",
+    amount: Number(data?.amount || 0),
+    fee: Number(data?.fee || 0),
+    total: Number(data?.total || 0),
+    feePayer: data?.feePayer === "customer" ? "customer" : "merchant",
+    currency: "INR",
+    description: typeof data?.description === "string" ? data.description : "",
+    merchantDisplayName: typeof data?.merchantDisplayName === "string" ? data.merchantDisplayName : "Test Merchant",
+    expiresAt: data?.expiresAt || null
   };
 }
 
@@ -87,6 +102,30 @@ export function createApp({ config, paymentsClient, distDir, qrGenerator = QRCod
       return isValidToken(tok) ? `status:${tok}` : "status:invalid";
     },
     message: { code: "RATE_LIMITED", message: "Too many status requests for this checkout session" }
+  });
+
+  const linkLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: config.linkRateLimitPerMinute ?? 60,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    keyGenerator: (req) => {
+      const pid = typeof req.query?.publicId === "string" ? req.query.publicId : req.body?.publicId;
+      return isValidPublicId(pid) ? `link:${pid}` : "link:invalid";
+    },
+    message: { code: "RATE_LIMITED", message: "Too many requests for this payment link" }
+  });
+
+  const linkStartLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: config.linkStartRateLimitPerMinute ?? 20,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    keyGenerator: (req) => {
+      const pid = typeof req.body?.publicId === "string" ? req.body.publicId : "";
+      return isValidPublicId(pid) ? `linkstart:${pid}` : "linkstart:invalid";
+    },
+    message: { code: "RATE_LIMITED", message: "Too many payment attempts for this link" }
   });
 
   let activePolls = 0;
@@ -199,8 +238,56 @@ export function createApp({ config, paymentsClient, distDir, qrGenerator = QRCod
     return res.sendFile(indexPath);
   }
 
+  app.get("/api/link", linkLimiter, async (req, res, next) => {
+    try {
+      const publicId = typeof req.query.publicId === "string" ? req.query.publicId.trim() : "";
+      if (!isValidPublicId(publicId)) {
+        return res.status(404).json({ code: "NOT_FOUND", message: "Payment link not found" });
+      }
+      const { data } = await paymentsClient.lookupLink(publicId);
+      res.set("Cache-Control", "no-store");
+      res.json(mapLinkDto(data));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post("/api/link/start", linkStartLimiter, async (req, res, next) => {
+    try {
+      const body = req.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return res.status(400).json({ code: "INVALID_REQUEST", message: "Request body must be a JSON object" });
+      }
+      const publicId = typeof body.publicId === "string" ? body.publicId.trim() : "";
+      if (!isValidPublicId(publicId)) {
+        return res.status(404).json({ code: "NOT_FOUND", message: "Payment link not found" });
+      }
+      const { data } = await paymentsClient.startLink(publicId);
+      const token = typeof data?.token === "string" ? data.token.trim() : "";
+      if (!isValidToken(token)) {
+        return res.status(502).json({ code: "BAD_GATEWAY", message: "Payment service returned an invalid checkout session" });
+      }
+      res.set("Cache-Control", "no-store");
+      res.status(201).json({ redirectPath: `/c/${token}` });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.get("/c/:token", ipLimiter, serveSpa);
   app.get("/c/:token/sandbox", ipLimiter, serveSpa);
+
+  app.get("/p/:publicId", ipLimiter, (req, res) => {
+    if (!isValidPublicId(req.params.publicId)) {
+      return res.status(404).json({ code: "NOT_FOUND", message: "Payment link not found" });
+    }
+    const indexPath = distDir ? path.join(distDir, "index.html") : null;
+    if (!indexPath || !fs.existsSync(indexPath)) {
+      return res.status(200).type("html").send("<!doctype html><html><body>Checkout UI not built</body></html>");
+    }
+    res.set("Cache-Control", "no-store");
+    return res.sendFile(indexPath);
+  });
 
   app.use((_req, res) => {
     res.status(404).json({ code: "NOT_FOUND", message: "Not found" });

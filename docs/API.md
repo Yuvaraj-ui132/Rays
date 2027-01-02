@@ -359,8 +359,33 @@ Inspect, retry, and close unresolved `NEEDS_REVIEW` ledger operations (protected
 | `409` | `REFUND_IN_PROGRESS` | Another refund operation is actively leased for this payment (`Retry-After` header set) |
 | `409` | `LEDGER_OP_NEEDS_REVIEW` | An unresolved `NEEDS_REVIEW` ledger operation blocks new operations on this payment until an admin retries (`POST /v1/admin/ledger-ops/{id}/retry`) or closes (`POST /v1/admin/ledger-ops/{id}/close`) it |
 | `409` | `LEDGER_OP_CLOSED` | The `Idempotency-Key` belongs to a `NEEDS_REVIEW` ledger operation that an admin closed |
+| `409` | `PAYMENT_LINK_ALREADY_PAID` | Payment link already has a successful (`authorized`, `captured`, or `refunded`) payment and cannot start another payment or be deactivated |
+| `409` | `PAYMENT_LINK_ATTEMPT_IN_PROGRESS` | Another checkout session or unresolved payment attempt is currently active for this payment link |
+| `409` | `PAYMENT_LINK_DEACTIVATED` | Payment link has been deactivated and cannot start a new payment |
+| `409` | `PAYMENT_LINK_EXPIRED` | Payment link has expired and cannot start a new payment |
 | `503` | `PAYMENT_PROCESSOR_UNAVAILABLE` | Simulator timed out, was unreachable, or returned non-`200`/`202` |
 | `503` | `WEBHOOK_GATEWAY_UNAVAILABLE` | Hookmend was unreachable or returned an error |
+
+---
+
+## Payment Links (`/v1/payment-links`)
+
+Reusable single-payment links backed by `checkout_sessions` (no second payment path). Authenticated with either an `rk_test_...` API key or an `rs_test_...` session token, strictly scoped to that merchant.
+
+| Method & Path | Description |
+| --- | --- |
+| `POST /v1/payment-links` | Create a link (`amount` integer paise, `currency: "INR"`, `description` 1–255 chars, optional `fee_payer`: `merchant`/`customer`, optional `expires_at` ISO-8601 future timestamp, default **7 days**, max 365 days). Returns `id`, `public_id` (`pl_<43 chars>`), `url` (`${CHECKOUT_BASE_URL}/p/<public_id>`), `status`, `expires_at`, `paid_payment_id`, `created_at`. |
+| `GET /v1/payment-links?limit=50` | List the merchant's links newest-first (`limit` 1–100). Returns `{ "data": [ ... ] }`. |
+| `GET /v1/payment-links/{id}` | View a single link (`404` if missing or owned by another merchant). `public_id` and `url` remain retrievable so the link can be copied again later. |
+| `POST /v1/payment-links/{id}/deactivate` | Idempotently deactivate a link (`409 PAYMENT_LINK_ALREADY_PAID` if already paid; `404` for another merchant). |
+
+Public pages are served by `services/checkout` at `GET /p/{public_id}` (backed by HMAC-signed internal `POST /internal/checkout/links/lookup` and `POST /internal/checkout/links/start`, rate-limited on both `/api/link` and `/api/link/start`). Clicking **Continue to payment** creates a normal `checkout_sessions` row under `FOR UPDATE` locking and redirects to `/c/{token}`.
+
+**Lifecycle guarantees:**
+- At most one active/unresolved attempt and at most one successful (`authorized`/`captured`/`refunded`) payment per link, even under concurrent requests or if an earlier checkout session expires while its payment is still `created`.
+- Retrying is allowed only after a real failure (`payment.status = 'failed'`) or an abandoned expired session with no payment row.
+- Deactivated, expired, or disabled-merchant links cannot start a new payment (nor pay an unpaid session created earlier). A payment already started before deactivation, expiry, or merchant disable still completes normally.
+- Public lookup returns `404` for disabled merchants and never exposes internal `merchantId`, `paymentId`, or checkout session tokens.
 
 ---
 
