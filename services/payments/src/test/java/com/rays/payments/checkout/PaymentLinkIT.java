@@ -246,70 +246,82 @@ class PaymentLinkIT {
     }
 
     @Test
-    void concurrentStartAllowsExactlyOneSessionAndOneSuccessfulPaymentWithRetryAfterFailure() throws Exception {
+    void unpaidSessionsAreReplacedOnNewStartWithRaceSafetyAndRetryAfterFailure() throws Exception {
         MerchantCreds m = createMerchant("PL Concurrency Merchant");
-        LinkInfo link = createLink(m.apiKey(), 20_000, "Limited Item", "merchant", null);
 
-        // Two browsers hit start simultaneously -> exactly 1 gets 201, 1 gets 409
-        ExecutorService pool = Executors.newFixedThreadPool(2);
-        CountDownLatch ready = new CountDownLatch(2);
-        CountDownLatch go = new CountDownLatch(1);
-        List<Callable<MvcResult>> tasks = new ArrayList<>();
-        for (int i = 0; i < 2; i++) {
-            tasks.add(() -> {
-                ready.countDown();
-                go.await();
-                return signedInternalPost("/internal/checkout/links/start",
-                        "{\"publicId\":\"" + link.publicId() + "\"}");
-            });
-        }
-        List<Future<MvcResult>> futures = tasks.stream().map(pool::submit).toList();
-        ready.await();
-        go.countDown();
-
-        List<Integer> statuses = new ArrayList<>();
+        // Repeated starts on an unpaid link expire prior sessions and keep status "active" (never payment_pending).
+        LinkInfo repeated = createLink(m.apiKey(), 20_000, "Limited Item", "merchant", null);
         String firstToken = null;
-        for (Future<MvcResult> f : futures) {
-            MvcResult r = f.get();
-            statuses.add(r.getResponse().getStatus());
-            if (r.getResponse().getStatus() == 201) {
-                firstToken = objectMapper.readTree(r.getResponse().getContentAsString()).get("token").asString();
+        String latestToken = null;
+        for (int i = 0; i < 4; i++) {
+            MvcResult r = signedInternalPost("/internal/checkout/links/start",
+                    "{\"publicId\":\"" + repeated.publicId() + "\"}");
+            assertThat(r.getResponse().getStatus()).isEqualTo(201);
+            String tok = objectMapper.readTree(r.getResponse().getContentAsString()).get("token").asString();
+            if (firstToken == null) {
+                firstToken = tok;
             }
+            latestToken = tok;
+            mockMvc.perform(get("/v1/payment-links/" + repeated.id())
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("active"));
+            MvcResult pub = signedInternalPost("/internal/checkout/links/lookup",
+                    "{\"publicId\":\"" + repeated.publicId() + "\"}");
+            assertThat(pub.getResponse().getStatus()).isEqualTo(200);
+            assertThat(objectMapper.readTree(pub.getResponse().getContentAsString()).get("status").asString())
+                    .isEqualTo("active");
         }
-        pool.shutdown();
+        Integer expiredCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM checkout_sessions WHERE payment_link_id = ? AND status = 'expired'",
+                Integer.class, repeated.id());
+        Integer openCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM checkout_sessions WHERE payment_link_id = ? AND status = 'open'",
+                Integer.class, repeated.id());
+        assertThat(expiredCount).isEqualTo(3);
+        assertThat(openCount).isEqualTo(1);
 
-        assertThat(statuses).containsExactlyInAnyOrder(201, 409);
-        assertThat(firstToken).isNotNull();
-        Integer sessionsForLink = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM checkout_sessions WHERE payment_link_id = ?", Integer.class, link.id());
-        assertThat(sessionsForLink).isEqualTo(1);
-
-        // Start payment on that checkout session
-        MvcResult pay1 = signedInternalPost("/internal/checkout/pay",
+        // Old replaced session cannot pay; latest session can pay cleanly
+        MvcResult oldPay = signedInternalPost("/internal/checkout/pay",
                 "{\"token\":\"" + firstToken + "\",\"method\":\"card\",\"outcome\":\"approve\"}");
+        assertThat(oldPay.getResponse().getStatus()).isEqualTo(409);
+
+        MvcResult pay1 = signedInternalPost("/internal/checkout/pay",
+                "{\"token\":\"" + latestToken + "\",\"method\":\"card\",\"outcome\":\"approve\"}");
         assertThat(pay1.getResponse().getStatus()).isEqualTo(202);
         UUID firstPaymentId = jdbcTemplate.queryForObject(
-                "SELECT payment_id FROM checkout_sessions WHERE payment_link_id = ?", UUID.class, link.id());
+                "SELECT payment_id FROM checkout_sessions WHERE payment_link_id = ? AND payment_id IS NOT NULL",
+                UUID.class, repeated.id());
         assertThat(firstPaymentId).isNotNull();
+
+        // While payment is unresolved ('created'), merchant & public status show payment_pending
+        mockMvc.perform(get("/v1/payment-links/" + repeated.id())
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("payment_pending"));
+        MvcResult pendingPub = signedInternalPost("/internal/checkout/links/lookup",
+                "{\"publicId\":\"" + repeated.publicId() + "\"}");
+        assertThat(objectMapper.readTree(pendingPub.getResponse().getContentAsString()).get("status").asString())
+                .isEqualTo("payment_pending");
 
         // Expire the checkout session while payment is STILL 'created' (unresolved): link must stay blocked!
         jdbcTemplate.update(
                 "UPDATE checkout_sessions SET expires_at = ? WHERE payment_id = ?",
                 Timestamp.from(Instant.now().minusSeconds(60)), firstPaymentId);
         MvcResult whilePending = signedInternalPost("/internal/checkout/links/start",
-                "{\"publicId\":\"" + link.publicId() + "\"}");
+                "{\"publicId\":\"" + repeated.publicId() + "\"}");
         assertThat(whilePending.getResponse().getStatus()).isEqualTo(409);
         assertThat(whilePending.getResponse().getContentAsString()).contains("PAYMENT_LINK_ATTEMPT_IN_PROGRESS");
 
-        // Real failure allows retry -> creates a second checkout session
+        // Real failure allows retry -> creates a new checkout session
         jdbcTemplate.update("UPDATE payments SET status = 'failed' WHERE id = ?", firstPaymentId);
         MvcResult retryStart = signedInternalPost("/internal/checkout/links/start",
-                "{\"publicId\":\"" + link.publicId() + "\"}");
+                "{\"publicId\":\"" + repeated.publicId() + "\"}");
         assertThat(retryStart.getResponse().getStatus()).isEqualTo(201);
         String secondToken = objectMapper.readTree(retryStart.getResponse().getContentAsString()).get("token").asString();
-        assertThat(secondToken).isNotEqualTo(firstToken);
+        assertThat(secondToken).isNotEqualTo(latestToken);
 
-        // Pay second session and mark captured -> link becomes 'paid'; further start & deactivate return 409
+        // Pay second session and mark authorized -> captured: link becomes 'paid'; further start & deactivate return 409
         MvcResult pay2 = signedInternalPost("/internal/checkout/pay",
                 "{\"token\":\"" + secondToken + "\",\"method\":\"upi\",\"outcome\":\"approve\"}");
         assertThat(pay2.getResponse().getStatus()).isEqualTo(202);
@@ -320,20 +332,64 @@ class PaymentLinkIT {
         jdbcTemplate.update("UPDATE payments SET status = 'captured' WHERE id = ?", secondPaymentId);
 
         MvcResult afterPaid = signedInternalPost("/internal/checkout/links/start",
-                "{\"publicId\":\"" + link.publicId() + "\"}");
+                "{\"publicId\":\"" + repeated.publicId() + "\"}");
         assertThat(afterPaid.getResponse().getStatus()).isEqualTo(409);
         assertThat(afterPaid.getResponse().getContentAsString()).contains("PAYMENT_LINK_ALREADY_PAID");
 
-        mockMvc.perform(post("/v1/payment-links/" + link.id() + "/deactivate")
+        mockMvc.perform(post("/v1/payment-links/" + repeated.id() + "/deactivate")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey()))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("PAYMENT_LINK_ALREADY_PAID"));
 
-        mockMvc.perform(get("/v1/payment-links/" + link.id())
+        mockMvc.perform(get("/v1/payment-links/" + repeated.id())
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + m.apiKey()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("paid"))
                 .andExpect(jsonPath("$.paid_payment_id").value(secondPaymentId.toString()));
+
+        // Race: pay on old session racing a new start -> strictly one wins, exactly one payment created
+        LinkInfo raced = createLink(m.apiKey(), 12_000, "Race Item", "merchant", null);
+        String oldRaceToken = objectMapper.readTree(signedInternalPost("/internal/checkout/links/start",
+                "{\"publicId\":\"" + raced.publicId() + "\"}").getResponse().getContentAsString()).get("token").asString();
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch go = new CountDownLatch(1);
+        Future<MvcResult> payOldFuture = pool.submit(() -> {
+            ready.countDown();
+            go.await();
+            return signedInternalPost("/internal/checkout/pay",
+                    "{\"token\":\"" + oldRaceToken + "\",\"method\":\"card\",\"outcome\":\"approve\"}");
+        });
+        Future<MvcResult> newStartFuture = pool.submit(() -> {
+            ready.countDown();
+            go.await();
+            return signedInternalPost("/internal/checkout/links/start",
+                    "{\"publicId\":\"" + raced.publicId() + "\"}");
+        });
+        ready.await();
+        go.countDown();
+        MvcResult payOldRes = payOldFuture.get();
+        MvcResult newStartRes = newStartFuture.get();
+        pool.shutdown();
+
+        int payOldStatus = payOldRes.getResponse().getStatus();
+        int newStartStatus = newStartRes.getResponse().getStatus();
+        if (payOldStatus == 202) {
+            assertThat(newStartStatus).isEqualTo(409);
+            assertThat(newStartRes.getResponse().getContentAsString()).contains("PAYMENT_LINK_ATTEMPT_IN_PROGRESS");
+        } else {
+            assertThat(payOldStatus).isEqualTo(409);
+            assertThat(newStartStatus).isEqualTo(201);
+            String winningToken = objectMapper.readTree(newStartRes.getResponse().getContentAsString()).get("token").asString();
+            assertThat(signedInternalPost("/internal/checkout/pay",
+                    "{\"token\":\"" + winningToken + "\",\"method\":\"card\",\"outcome\":\"approve\"}")
+                    .getResponse().getStatus()).isEqualTo(202);
+        }
+        Integer paymentsForRaced = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM checkout_sessions WHERE payment_link_id = ? AND payment_id IS NOT NULL",
+                Integer.class, raced.id());
+        assertThat(paymentsForRaced).isEqualTo(1);
     }
 
     @Test

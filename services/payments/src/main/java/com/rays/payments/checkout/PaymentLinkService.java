@@ -377,11 +377,9 @@ public class PaymentLinkService {
                         }
                         // Real failure: allow retry below by creating a fresh checkout session.
                     } else {
-                        if ("open".equals(active.status()) && active.expiresAt().isAfter(now)) {
-                            return StartOutcome.error(HttpStatus.CONFLICT, "PAYMENT_LINK_ATTEMPT_IN_PROGRESS",
-                                    "A checkout session is already open for this link");
-                        }
-                        if ("open".equals(active.status()) && !active.expiresAt().isAfter(now)) {
+                        // No payment has been started on the active session yet: expire and replace it
+                        // so abandoned tabs never block the link.
+                        if ("open".equals(active.status())) {
                             jdbcTemplate.update(
                                     "UPDATE checkout_sessions SET status = 'expired', updated_at = ? WHERE id = ?",
                                     Timestamp.from(now), active.id()
@@ -514,19 +512,13 @@ public class PaymentLinkService {
         if (!expiresAt.isAfter(now)) {
             return "expired";
         }
-        if (activeSessionId != null) {
-            if (activeSessionPaymentId != null) {
-                if ("authorized".equals(activePaymentStatus)
-                        || "captured".equals(activePaymentStatus)
-                        || "refunded".equals(activePaymentStatus)) {
-                    return "paid";
-                }
-                if (!"failed".equals(activePaymentStatus)) {
-                    return "payment_pending";
-                }
-                return "active";
+        if (activeSessionId != null && activeSessionPaymentId != null) {
+            if ("authorized".equals(activePaymentStatus)
+                    || "captured".equals(activePaymentStatus)
+                    || "refunded".equals(activePaymentStatus)) {
+                return "paid";
             }
-            if (activeSessionExpiresAt != null && activeSessionExpiresAt.isAfter(now)) {
+            if (!"failed".equals(activePaymentStatus)) {
                 return "payment_pending";
             }
         }

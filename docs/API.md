@@ -360,7 +360,7 @@ Inspect, retry, and close unresolved `NEEDS_REVIEW` ledger operations (protected
 | `409` | `LEDGER_OP_NEEDS_REVIEW` | An unresolved `NEEDS_REVIEW` ledger operation blocks new operations on this payment until an admin retries (`POST /v1/admin/ledger-ops/{id}/retry`) or closes (`POST /v1/admin/ledger-ops/{id}/close`) it |
 | `409` | `LEDGER_OP_CLOSED` | The `Idempotency-Key` belongs to a `NEEDS_REVIEW` ledger operation that an admin closed |
 | `409` | `PAYMENT_LINK_ALREADY_PAID` | Payment link already has a successful (`authorized`, `captured`, or `refunded`) payment and cannot start another payment or be deactivated |
-| `409` | `PAYMENT_LINK_ATTEMPT_IN_PROGRESS` | Another checkout session or unresolved payment attempt is currently active for this payment link |
+| `409` | `PAYMENT_LINK_ATTEMPT_IN_PROGRESS` | A payment attempt exists and is unresolved for this payment link (unpaid sessions are replaced on a new start) |
 | `409` | `PAYMENT_LINK_DEACTIVATED` | Payment link has been deactivated and cannot start a new payment |
 | `409` | `PAYMENT_LINK_EXPIRED` | Payment link has expired and cannot start a new payment |
 | `503` | `PAYMENT_PROCESSOR_UNAVAILABLE` | Simulator timed out, was unreachable, or returned non-`200`/`202` |
@@ -382,8 +382,8 @@ Reusable single-payment links backed by `checkout_sessions` (no second payment p
 Public pages are served by `services/checkout` at `GET /p/{public_id}` (backed by HMAC-signed internal `POST /internal/checkout/links/lookup` and `POST /internal/checkout/links/start`, rate-limited on both `/api/link` and `/api/link/start`). Clicking **Continue to payment** creates a normal `checkout_sessions` row under `FOR UPDATE` locking and redirects to `/c/{token}`.
 
 **Lifecycle guarantees:**
-- At most one active/unresolved attempt and at most one successful (`authorized`/`captured`/`refunded`) payment per link, even under concurrent requests or if an earlier checkout session expires while its payment is still `created`.
-- Retrying is allowed only after a real failure (`payment.status = 'failed'`) or an abandoned expired session with no payment row.
+- At most one unresolved payment attempt and at most one successful (`authorized`/`captured`/`refunded`) payment per link. If a link's active checkout session has **no payment yet**, a new start marks the old session `expired` and creates a new one (neither public nor merchant status reports `payment_pending` for an unpaid session).
+- Retry is allowed after a real failure (`payment.status = 'failed'`). New starts stay blocked while an earlier payment exists and is unresolved (even if its checkout session expired).
 - Deactivated, expired, or disabled-merchant links cannot start a new payment (nor pay an unpaid session created earlier). A payment already started before deactivation, expiry, or merchant disable still completes normally.
 - Public lookup returns `404` for disabled merchants and never exposes internal `merchantId`, `paymentId`, or checkout session tokens.
 

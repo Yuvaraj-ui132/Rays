@@ -29,7 +29,7 @@
 ### Payment Links (`V12`)
 - Payment links reuse `checkout_sessions` (`checkout_sessions.payment_link_id`) and the existing `/c/:token` UI and payment flow — no second payment path.
 - Lock order is always `payment_links` (`FOR UPDATE`) → `checkout_sessions` (`FOR UPDATE`) → `merchants` (`FOR SHARE`) to prevent deadlocks.
-- Exactly one unresolved attempt and at most one successful (`authorized`, `captured`, `refunded`) payment per link. Retry is allowed only after a real failure (`payment.status = 'failed'`) or an abandoned expired session with no payment row.
+- Exactly one unresolved payment attempt and at most one successful (`authorized`, `captured`, `refunded`) payment per link. If a link's active checkout session has **no payment yet**, a new start expires and replaces it (and neither public nor merchant status reports `payment_pending` for an unpaid session). Retry is also allowed after a real failure (`payment.status = 'failed'`).
 - Deactivated, expired, or disabled-merchant links cannot start a payment (including unpaid sessions created earlier). Payments already started before deactivation, expiry, or merchant disable continue to settle normally.
 - Public `/p/:publicId`, `/api/link`, and `/api/link/start` routes are rate-limited separately in `services/checkout`.
 
