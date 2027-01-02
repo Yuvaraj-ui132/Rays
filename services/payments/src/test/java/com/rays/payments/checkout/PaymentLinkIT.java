@@ -316,6 +316,7 @@ class PaymentLinkIT {
         UUID secondPaymentId = jdbcTemplate.queryForObject(
                 "SELECT payment_id FROM checkout_sessions WHERE token_hash = ?",
                 UUID.class, CheckoutTokenGenerator.hashToken(secondToken));
+        jdbcTemplate.update("UPDATE payments SET status = 'authorized' WHERE id = ?", secondPaymentId);
         jdbcTemplate.update("UPDATE payments SET status = 'captured' WHERE id = ?", secondPaymentId);
 
         MvcResult afterPaid = signedInternalPost("/internal/checkout/links/start",
