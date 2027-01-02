@@ -136,7 +136,7 @@ class PaymentLinkIT {
                 .andExpect(status().isCreated())
                 .andReturn();
         JsonNode json = objectMapper.readTree(res.getResponse().getContentAsString());
-        return new MerchantCreds(UUID.fromString(json.get("id").asString()), json.get("apiKey").asString());
+        return new MerchantCreds(UUID.fromString(json.get("merchantId").asString()), json.get("apiKey").asString());
     }
 
     private String signupSessionToken(String email) throws Exception {
