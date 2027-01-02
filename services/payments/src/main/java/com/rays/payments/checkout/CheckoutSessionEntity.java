@@ -24,6 +24,9 @@ public class CheckoutSessionEntity {
     @Column(name = "merchant_id", nullable = false, updatable = false)
     private UUID merchantId;
 
+    @Column(name = "payment_link_id", updatable = false)
+    private UUID paymentLinkId;
+
     @Column(name = "amount_paise", nullable = false, updatable = false)
     private long amountPaise;
 
@@ -97,6 +100,10 @@ public class CheckoutSessionEntity {
 
     public UUID getMerchantId() {
         return merchantId;
+    }
+
+    public UUID getPaymentLinkId() {
+        return paymentLinkId;
     }
 
     public long getAmountPaise() {

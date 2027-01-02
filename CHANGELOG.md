@@ -5,6 +5,17 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 > **TEST MODE ONLY — FAKE MONEY.** Never use Rays with real card numbers, real bank accounts, or real funds.
 
+## [Unreleased]
+
+### Added
+- **Payment links backed by existing hosted checkout sessions (`V12`):**
+  - Added `payment_links` table and nullable `checkout_sessions.payment_link_id` (`V12__payment_links.sql`), purely additive for existing databases.
+  - Added merchant endpoints `POST /v1/payment-links`, `GET /v1/payment-links`, `GET /v1/payment-links/{id}`, and `POST /v1/payment-links/{id}/deactivate`, authenticated with either `rk_test_` API keys or `rs_test_` session tokens and strictly scoped to the owning merchant.
+  - Generates high-entropy retrievable `pl_<43 base64url chars>` public IDs with optional `expires_at` (default 7 days, max 365 days), `description`, and `fee_payer` (`merchant` or `customer`).
+  - Added HMAC-signed internal endpoints `POST /internal/checkout/links/lookup` and `POST /internal/checkout/links/start` under `/internal/checkout/**`.
+  - Added rate-limited public routes in `services/checkout` (`GET /p/:publicId`, `GET /api/link`, `POST /api/link/start`) and a minimal `/p/:publicId` React view that redirects to the existing `/c/:token` checkout flow (no second payment path).
+  - Enforced deadlock-free lock order (`payment_links FOR UPDATE` → `checkout_sessions FOR UPDATE` → `merchants FOR SHARE`): if an active session has no payment yet, a new start expires and replaces it (status stays `active`, never `payment_pending`); unresolved payment attempts block new starts (`409 PAYMENT_LINK_ATTEMPT_IN_PROGRESS`); at most one successful (`authorized`/`captured`/`refunded`) payment per link; retry allowed after a real failure (`payment.status = 'failed'`); deactivated/expired/disabled-merchant links cannot start new payments (generic `404` for disabled merchants) while already-started payments continue to complete.
+
 ## [0.7.0] - 2027-01-01
 
 ### Added

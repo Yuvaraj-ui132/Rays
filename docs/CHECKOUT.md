@@ -22,7 +22,16 @@
 | --- | --- | --- |
 | Merchant API (`payments`) | `POST /v1/checkout/sessions`, `GET /v1/checkout/sessions/{id}` | Merchant `rk_test_` Bearer API key |
 | Internal Checkout API (`payments`) | `POST /internal/checkout/lookup`, `POST /internal/checkout/pay`, `POST /internal/checkout/status` | HMAC-SHA256 (`CHECKOUT_INTERNAL_SECRET`, timestamp in seconds ±300 s) |
-| Public Checkout BFF (`checkout`) | `GET /c/:token`, `GET /c/:token/sandbox`, `GET /api/session`, `POST /api/pay`, `GET /api/status`, `GET /health` | Opaque 32-byte session token (never holds merchant API keys) |
+| Public Checkout BFF (`checkout`) | `GET /c/:token`, `GET /c/:token/sandbox`, `GET /api/session`, `POST /api/pay`, `GET /api/status`, `GET /p/:publicId`, `GET /api/link`, `POST /api/link/start`, `GET /health` | Opaque 32-byte session token or `pl_` public link ID (never holds merchant API keys) |
+| Merchant Payment Links (`payments`) | `POST /v1/payment-links`, `GET /v1/payment-links`, `GET /v1/payment-links/{id}`, `POST /v1/payment-links/{id}/deactivate` | Merchant `rk_test_` API key or `rs_test_` session token |
+| Internal Payment Links (`payments`) | `POST /internal/checkout/links/lookup`, `POST /internal/checkout/links/start` | HMAC-SHA256 (`CHECKOUT_INTERNAL_SECRET`, timestamp in seconds ±300 s) |
+
+### Payment Links (`V12`)
+- Payment links reuse `checkout_sessions` (`checkout_sessions.payment_link_id`) and the existing `/c/:token` UI and payment flow — no second payment path.
+- Lock order is always `payment_links` (`FOR UPDATE`) → `checkout_sessions` (`FOR UPDATE`) → `merchants` (`FOR SHARE`) to prevent deadlocks.
+- Exactly one unresolved payment attempt and at most one successful (`authorized`, `captured`, `refunded`) payment per link. If a link's active checkout session has **no payment yet**, a new start expires and replaces it (and neither public nor merchant status reports `payment_pending` for an unpaid session). Retry is also allowed after a real failure (`payment.status = 'failed'`).
+- Deactivated, expired, or disabled-merchant links cannot start a payment (including unpaid sessions created earlier). Payments already started before deactivation, expiry, or merchant disable continue to settle normally.
+- Public `/p/:publicId`, `/api/link`, and `/api/link/start` routes are rate-limited separately in `services/checkout`.
 
 ## 3. Threat Model
 

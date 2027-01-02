@@ -12,6 +12,7 @@ const TEST_BANKS = [
 ];
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
+const PUBLIC_ID_RE = /^pl_[A-Za-z0-9_-]{43}$/;
 
 export function formatRs(paise) {
   const n = Number(paise || 0);
@@ -20,16 +21,27 @@ export function formatRs(paise) {
 
 export function parseRoute(pathname) {
   const parts = String(pathname || "").split("/").filter(Boolean);
+  if (parts[0] === "p" && parts.length === 2 && parts[1] && PUBLIC_ID_RE.test(parts[1])) {
+    return { view: "payment_link", token: null, publicId: parts[1] };
+  }
   if (parts[0] !== "c" || !parts[1] || !TOKEN_RE.test(parts[1])) {
-    return { view: "not_found", token: null };
+    return { view: "not_found", token: null, publicId: null };
   }
   if (parts.length === 2) {
-    return { view: "checkout", token: parts[1] };
+    return { view: "checkout", token: parts[1], publicId: null };
   }
   if (parts.length === 3 && parts[2] === "sandbox") {
-    return { view: "sandbox", token: parts[1] };
+    return { view: "sandbox", token: parts[1], publicId: null };
   }
-  return { view: "not_found", token: null };
+  return { view: "not_found", token: null, publicId: null };
+}
+
+export function mapLinkStatusLabel(status) {
+  if (status === "paid") return "This payment link has already been paid.";
+  if (status === "deactivated") return "This payment link has been deactivated.";
+  if (status === "expired") return "This payment link has expired.";
+  if (status === "payment_pending") return "A payment attempt is currently in progress for this link.";
+  return "Ready to pay";
 }
 
 export function mapStatusLabel(status, paymentStatus) {
@@ -61,6 +73,7 @@ export default function App({ initialPath }) {
   const route = parseRoute(initialPath ?? (typeof window !== "undefined" ? window.location.pathname : "/"));
   const [theme, setTheme] = useState(getInitialTheme);
   const [session, setSession] = useState(null);
+  const [paymentLink, setPaymentLink] = useState(null);
   const [loading, setLoading] = useState(route.view !== "not_found");
   const [error, setError] = useState("");
   const [method, setMethod] = useState("card");
@@ -98,11 +111,61 @@ export default function App({ initialPath }) {
     }
   }, [route.token]);
 
+  const fetchPaymentLink = useCallback(async () => {
+    if (!route.publicId) return;
+    setLoading(true);
+    setError("");
+    try {
+      const res = await fetch(`/api/link?publicId=${encodeURIComponent(route.publicId)}`);
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setError(data?.message || "Could not load payment link");
+        setLoading(false);
+        return;
+      }
+      setPaymentLink(data);
+    } catch {
+      setError("Could not reach checkout service");
+    } finally {
+      setLoading(false);
+    }
+  }, [route.publicId]);
+
   useEffect(() => {
-    if (route.view !== "not_found") {
+    if (route.view === "payment_link") {
+      fetchPaymentLink();
+    } else if (route.view !== "not_found") {
       fetchSession();
     }
-  }, [route.view, fetchSession]);
+  }, [route.view, fetchSession, fetchPaymentLink]);
+
+  async function startPaymentLink() {
+    if (!route.publicId) return;
+    setSubmitting(true);
+    setError("");
+    try {
+      const res = await fetch("/api/link/start", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ publicId: route.publicId })
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setError(data?.message || "Could not start payment");
+        await fetchPaymentLink();
+        return;
+      }
+      if (typeof data?.redirectPath === "string" && data.redirectPath.startsWith("/c/")) {
+        window.location.assign(data.redirectPath);
+        return;
+      }
+      setError("Invalid checkout redirect received");
+    } catch {
+      setError("Could not reach checkout service");
+    } finally {
+      setSubmitting(false);
+    }
+  }
 
   // Poll status while session is open (waiting for phone QR action) or processing.
   // Use slower polling while idle so open pages do not exhaust rate limits, and back off on 429.
@@ -210,11 +273,54 @@ export default function App({ initialPath }) {
           </div>
         )}
 
-        {route.view !== "not_found" && !loading && error && !session && (
+        {route.view !== "not_found" && !loading && error && !session && !paymentLink && (
           <div className="status-box status-err" role="alert">
-            <h1>Unable to load session</h1>
+            <h1>{route.view === "payment_link" ? "Unable to load payment link" : "Unable to load session"}</h1>
             <p>{error}</p>
           </div>
+        )}
+
+        {route.view === "payment_link" && paymentLink && (
+          <section aria-label="Payment link">
+            <p className="muted">{paymentLink.merchantDisplayName}</p>
+            <h1>{paymentLink.description}</h1>
+            <div className="row">
+              <span>Amount</span>
+              <span>{formatRs(paymentLink.amount)}</span>
+            </div>
+            {paymentLink.fee > 0 && (
+              <div className="row">
+                <span>Service fee</span>
+                <span>{formatRs(paymentLink.fee)}</span>
+              </div>
+            )}
+            <div className="row row-total">
+              <span>Total</span>
+              <span>{formatRs(paymentLink.total)}</span>
+            </div>
+            {paymentLink.expiresAt && (
+              <p className="muted">Expires: {new Date(paymentLink.expiresAt).toLocaleString()}</p>
+            )}
+            {paymentLink.status === "active" ? (
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={submitting}
+                onClick={startPaymentLink}
+              >
+                {submitting ? "Starting checkout..." : `Continue to payment (${formatRs(paymentLink.total)})`}
+              </button>
+            ) : (
+              <div className="status-box" role="status">
+                <p>{mapLinkStatusLabel(paymentLink.status)}</p>
+              </div>
+            )}
+            {error && (
+              <div className="status-box status-err" role="alert">
+                <p>{error}</p>
+              </div>
+            )}
+          </section>
         )}
 
         {route.view === "sandbox" && session && (
